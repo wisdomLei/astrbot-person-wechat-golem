@@ -1,0 +1,17 @@
+{
+  "sender": {
+    "value": "123@chatroom"
+  },
+  "receiver": {
+    "value": "wxid_bot"
+  },
+  "room_id": "123@chatroom",
+  "room_name": "测试群",
+  "create_time": 1700000002,
+  "id": 1004,
+  "new_id": 7000000000000000001,
+  "type": 49,
+  "content": {
+    "value": "wxid_sender:\n<?xml version=\"1.0\"?>\n<msg>\n\t<appmsg>\n\t\t<title>smoke.txt</title>\n\t\t<type>6</type>\n\t\t<appattach>\n\t\t\t<totallen>41</totallen>\n\t\t\t<attachid>dummyattachid</attachid>\n\t\t\t<cdnattachurl>dummycdnattachurl</cdnattachurl>\n\t\t\t<aeskey>dummyaeskey</aeskey>\n\t\t\t<fileext>.txt</fileext>\n\t\t\t<overwrite_newmsgid>3333333333333333333</overwrite_newmsgid>\n\t\t\t<fileuploadtoken><![CDATA[dummy-upload-token]]></fileuploadtoken>\n\t\t</appattach>\n\t\t<md5>dummy-md5</md5>\n\t</appmsg>\n\t<extcommoninfo>\n\t\t<media_expire_at>1798249430</media_expire_at>\n\t</extcommoninfo>\n\t<fromusername>wxid_sender</fromusername>\n\t<scene>0</scene>\n\t<appinfo>\n\t\t<version>1</version>\n\t\t<appname />\n\t</appinfo>\n\t<commenturl />\n</msg>\n"
+  }
+}

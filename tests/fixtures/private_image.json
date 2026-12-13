@@ -1,0 +1,15 @@
+{
+  "id": 1011,
+  "new_id": 2011,
+  "type": 3,
+  "content": {
+    "value": "wxid_sender:\n<?xml version=\"1.0\"?>\n<msg>\n\t<img aeskey=\"bigkey\" encryver=\"1\" cdnthumbaeskey=\"thumbkey\" cdnthumburl=\"thumbfileid\" cdnmidimgurl=\"midfileid\" length=\"642761\" md5=\"124819abc\" cdnthumbwidth=\"223\" cdnthumbheight=\"503\" />\n</msg>\n"
+  },
+  "sender": {
+    "value": "wxid_sender"
+  },
+  "receiver": {
+    "value": "wxid_bot"
+  },
+  "create_time": 1700000000
+}

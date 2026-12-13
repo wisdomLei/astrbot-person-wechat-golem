@@ -1,0 +1,17 @@
+{
+  "sender": {
+    "value": "wxid_sender"
+  },
+  "receiver": {
+    "value": "wxid_bot"
+  },
+  "room_id": "123@chatroom",
+  "room_name": "测试群",
+  "create_time": 1700000000,
+  "id": 1009,
+  "new_id": 2009,
+  "type": 49,
+  "content": {
+    "value": "wxid_sender:\n&lt;?xml version=\"1.0\"?&gt;\n&lt;msg&gt;&lt;appmsg&gt;&lt;title&gt;转义链接&lt;/title&gt;&lt;type&gt;5&lt;/type&gt;\n&lt;url&gt;https://example.com/a?x=1&amp;amp;y=2&lt;/url&gt;&lt;/appmsg&gt;&lt;/msg&gt;"
+  }
+}

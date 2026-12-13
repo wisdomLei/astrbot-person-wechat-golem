@@ -1,0 +1,9 @@
+{
+  "id": 1,
+  "new_id": 2,
+  "content": {"value": "wxid_sender:\n你好"},
+  "sender": {"value": "123@chatroom"},
+  "receiver": {"value": "wxid_bot"},
+  "type": 1,
+  "create_time": 1700000000
+}

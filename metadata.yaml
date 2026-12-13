@@ -1,0 +1,8 @@
+name: wechat_golem
+display_name: 微信（Golem）
+desc: 通过 Golem Core 接入个人微信的平台适配器（文本与富媒体收发、SSE 订阅、输入状态、群资料、撤回、拍一拍）。
+short_desc: Golem Core 个人微信适配器
+version: 0.2.0
+author: alei
+repo: https://github.com/wisdomLei/astrbot-person-wechat-golem
+astrbot_version: ">=4.0.0"

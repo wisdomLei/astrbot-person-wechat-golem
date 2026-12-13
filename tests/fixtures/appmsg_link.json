@@ -1,0 +1,17 @@
+{
+  "sender": {
+    "value": "wxid_sender"
+  },
+  "receiver": {
+    "value": "wxid_bot"
+  },
+  "room_id": "123@chatroom",
+  "room_name": "测试群",
+  "create_time": 1700000000,
+  "id": 1006,
+  "new_id": 2006,
+  "type": 49,
+  "content": {
+    "value": "wxid_sender:\n<?xml version=\"1.0\"?>\n<msg>\n\t<appmsg>\n\t\t<title>一篇文章</title>\n\t\t<des>文章摘要</des>\n\t\t<type>5</type>\n\t\t<url>https://mp.weixin.qq.com/s?__biz=abc&amp;mid=1&amp;idx=1</url>\n\t</appmsg>\n</msg>\n"
+  }
+}

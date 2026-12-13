@@ -1,0 +1,17 @@
+{
+  "sender": {
+    "value": "wxid_sender"
+  },
+  "receiver": {
+    "value": "wxid_bot"
+  },
+  "room_id": "123@chatroom",
+  "room_name": "测试群",
+  "create_time": 1700000000,
+  "id": 1005,
+  "new_id": 2005,
+  "type": 49,
+  "content": {
+    "value": "wxid_sender:\n<?xml version=\"1.0\"?>\n<msg>\n\t<appmsg>\n\t\t<title>季度报告.pdf</title>\n\t\t<type>6</type>\n\t\t<appattach>\n\t\t\t<totallen>1048576</totallen>\n\t\t\t<filename>季度报告.pdf</filename>\n\t\t\t<fileext>pdf</fileext>\n\t\t\t<cdnattachurl>attachfileid</cdnattachurl>\n\t\t\t<aeskey>attachkey</aeskey>\n\t\t</appattach>\n\t</appmsg>\n</msg>\n"
+  }
+}

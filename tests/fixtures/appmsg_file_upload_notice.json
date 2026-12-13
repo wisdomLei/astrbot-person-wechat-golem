@@ -1,0 +1,17 @@
+{
+  "sender": {
+    "value": "123@chatroom"
+  },
+  "receiver": {
+    "value": "wxid_bot"
+  },
+  "room_id": "123@chatroom",
+  "room_name": "测试群",
+  "create_time": 1700000001,
+  "id": 1003,
+  "new_id": 3333333333333333333,
+  "type": 49,
+  "content": {
+    "value": "wxid_sender:\n<?xml version=\"1.0\"?>\n<msg>\n\t<appmsg appid=\"\" sdkver=\"0\">\n\t\t<title><![CDATA[smoke.txt]]></title>\n\t\t<type>74</type>\n\t\t<showtype>0</showtype>\n\t\t<appattach>\n\t\t\t<totallen>41</totallen>\n\t\t\t<fileext><![CDATA[.txt]]></fileext>\n\t\t\t<fileuploadtoken>dummy-upload-token</fileuploadtoken>\n\t\t\t<status>0</status>\n\t\t\t<cdnthumburl><![CDATA[]]></cdnthumburl>\n\t\t\t<cdnthumbmd5><![CDATA[]]></cdnthumbmd5>\n\t\t\t<cdnthumbaeskey><![CDATA[]]></cdnthumbaeskey>\n\t\t\t<cdnthumblength>0</cdnthumblength>\n\t\t\t<cdnthumbheight>0</cdnthumbheight>\n\t\t\t<cdnthumbwidth>0</cdnthumbwidth>\n\t\t</appattach>\n\t\t<md5><![CDATA[dummy-md5]]></md5>\n\t\t<laninfo><![CDATA[]]></laninfo>\n\t</appmsg>\n\t<fromusername>wxid_sender</fromusername>\n</msg>\n"
+  }
+}

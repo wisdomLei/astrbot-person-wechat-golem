@@ -1,0 +1,18 @@
+{
+  "sender": {
+    "value": "wxid_sender"
+  },
+  "receiver": {
+    "value": "wxid_bot"
+  },
+  "room_id": "123@chatroom",
+  "room_name": "测试群",
+  "create_time": 1700000000,
+  "id": 1010,
+  "new_id": 2010,
+  "type": 1,
+  "content": {
+    "value": "wxid_sender:\n@机器人 你好"
+  },
+  "source": "<msgsource><atuserlist><![CDATA[wxid_bot,wxid_other]]></atuserlist><silence>1</silence></msgsource>"
+}

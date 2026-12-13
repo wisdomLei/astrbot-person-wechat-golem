@@ -1,0 +1,10 @@
+{
+  "id": 35,
+  "new_id": 36,
+  "content": {"value": "zhangsan:\n测试消息"},
+  "sender": {"value": "123@chatroom"},
+  "receiver": {"value": "wxid_bot"},
+  "source": "<msgsource><silence>1</silence><membercount>325</membercount></msgsource>",
+  "type": 1,
+  "create_time": 1700000000
+}

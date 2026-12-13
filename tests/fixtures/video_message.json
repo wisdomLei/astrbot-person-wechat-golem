@@ -1,0 +1,17 @@
+{
+  "sender": {
+    "value": "wxid_sender"
+  },
+  "receiver": {
+    "value": "wxid_bot"
+  },
+  "room_id": "123@chatroom",
+  "room_name": "测试群",
+  "create_time": 1700000000,
+  "id": 1004,
+  "new_id": 2004,
+  "type": 43,
+  "content": {
+    "value": "wxid_sender:\n<?xml version=\"1.0\"?>\n<msg>\n\t<videomsg aeskey=\"videokey\" cdnvideourl=\"videofileid\" cdnthumbaeskey=\"thumbkey\" cdnthumburl=\"thumbfileid\" length=\"795236\" playlength=\"12\" cdnthumblength=\"5209\" fromusername=\"wxid_sender\" md5=\"f873ffc2\" />\n</msg>\n"
+  }
+}

@@ -1,0 +1,75 @@
+{
+  "base_url": {
+    "type": "string",
+    "description": "Golem Core 地址",
+    "hint": "Golem Core 的 HTTP 地址，默认 http://127.0.0.1:18080。",
+    "default": "http://127.0.0.1:18080"
+  },
+  "token": {
+    "type": "string",
+    "description": "接口令牌",
+    "hint": "Core 的 server.token。留空时尝试 token_file；都没有则仅适用于未设 token 的本机 Core。",
+    "default": "",
+    "secret": true
+  },
+  "token_file": {
+    "type": "string",
+    "description": "接口令牌文件",
+    "hint": "token 为空时从这里读取（只读第一行），适合 relaybot 生成的 core-token.txt。",
+    "default": ""
+  },
+  "group_info_cache_ttl_s": {
+    "type": "int",
+    "description": "群名缓存秒数",
+    "hint": "缓存入站消息里出现的群名称，供 get_group 兜底使用。0 表示不缓存。",
+    "default": 300
+  },
+  "group_profile_cache_ttl_s": {
+    "type": "int",
+    "description": "群资料缓存秒数",
+    "hint": "群名/成员数/公告/成员表的缓存时间；查询失败固定 60 秒后重试。0 表示每次都重新查。",
+    "default": 600
+  },
+  "download_images": {
+    "type": "bool",
+    "description": "是否下载入站图片",
+    "hint": "关闭后图片和表情只保留 [图片]/[表情] 占位文本，不产生 Image 组件，也不请求 CDN。",
+    "default": true
+  },
+  "download_voice": {
+    "type": "bool",
+    "description": "是否下载入站语音",
+    "hint": "关闭后不产生 Record 语音气泡；若 transcribe_voice 仍开启，仍会调用 Core 转写接口取文字。",
+    "default": true
+  },
+  "download_video": {
+    "type": "bool",
+    "description": "是否下载入站视频",
+    "hint": "关闭后视频只保留 [视频] 占位文本，不产生 Video 组件，也不请求 CDN。",
+    "default": true
+  },
+  "download_files": {
+    "type": "bool",
+    "description": "是否下载入站文件",
+    "hint": "关闭后 appmsg 文件不下载，只保留 [文件] 名称 文本。",
+    "default": true
+  },
+  "transcribe_voice": {
+    "type": "bool",
+    "description": "入站语音自动转文字",
+    "hint": "收到语音时调用 Core 的语音转写接口，把文字追加到消息链；失败仍保留 [语音] 占位。宿主也配置了 STT 时建议只开一边。",
+    "default": true
+  },
+  "media_cache_mb": {
+    "type": "int",
+    "description": "入站媒体缓存上限（MB）",
+    "hint": "图片/语音/视频/文件下载到 plugin_data 后占用超过该值时，按最旧文件清理。",
+    "default": 200
+  },
+  "media_cache_ttl_h": {
+    "type": "int",
+    "description": "入站媒体保留时长（小时）",
+    "hint": "超过该时长的下载文件会被清理；0 表示只按大小清理。",
+    "default": 24
+  }
+}

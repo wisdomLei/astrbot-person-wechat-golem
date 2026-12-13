@@ -1,0 +1,17 @@
+{
+  "sender": {
+    "value": "wxid_sender"
+  },
+  "receiver": {
+    "value": "wxid_bot"
+  },
+  "room_id": "123@chatroom",
+  "room_name": "测试群",
+  "create_time": 1700000000,
+  "id": 1008,
+  "new_id": 2008,
+  "type": 49,
+  "content": {
+    "value": "wxid_sender:\n<?xml version=\"1.0\"?>\n<msg>\n\t<appmsg>\n\t\t<title>当前微信版本不支持展示该内容，请升级至最新版本。</title>\n\t\t<type>51</type>\n\t\t<url>https://support.weixin.qq.com/update/</url>\n\t\t<finderFeed>\n\t\t\t<nickname>Excel职场老法师</nickname>\n\t\t\t<desc>表格注释小技巧</desc>\n\t\t</finderFeed>\n\t</appmsg>\n</msg>\n"
+  }
+}

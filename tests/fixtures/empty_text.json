@@ -1,0 +1,9 @@
+{
+  "id": 5,
+  "new_id": 6,
+  "content": {"value": "   "},
+  "sender": {"value": "wxid_a"},
+  "receiver": {"value": "wxid_bot"},
+  "type": 1,
+  "create_time": 1700000000
+}

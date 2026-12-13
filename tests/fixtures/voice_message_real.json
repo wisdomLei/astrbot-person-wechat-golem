@@ -1,0 +1,17 @@
+{
+  "sender": {
+    "value": "123@chatroom"
+  },
+  "receiver": {
+    "value": "wxid_bot"
+  },
+  "room_id": "123@chatroom",
+  "room_name": "测试群",
+  "create_time": 1700000000,
+  "id": 1002,
+  "new_id": 70000000000000002,
+  "type": 34,
+  "content": {
+    "value": "wxid_sender:\n<msg><voicemsg endflag=\"1\" cancelflag=\"0\" forwardflag=\"0\" voiceformat=\"4\" voicelength=\"1856\" length=\"2534\" bufid=\"0\" aeskey=\"voiceaeskey\" voiceurl=\"dummyvoiceurl\" voicemd5=\"\" clientmsgid=\"dummyclientmsgid\" fromusername=\"wxid_sender\" silklength=\"0\" /></msg>"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "id": 12,
+  "new_id": 99,
+  "content": {"value": "你好"},
+  "create_time": 1700000000,
+  "sender": {"value": "wxid_a"},
+  "receiver": {"value": "wxid_bot"},
+  "type": 1
+}

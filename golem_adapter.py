@@ -1,0 +1,896 @@
+"""AstrBot 平台适配器：微信（Golem）。
+
+能力：SSE 订阅、私聊/群聊文本与富媒体入站、文本/图片/语音/视频/文件/引用
+出站、群资料与成员缓存、入站/出站撤回、拍一拍、输入状态、按会话主动发送。
+合并转发、朋友圈、支付留给后续版本。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections import OrderedDict
+from dataclasses import replace
+from typing import Any
+
+from astrbot import logger
+from astrbot.api.event import MessageChain
+from astrbot.api.message_components import Plain
+from astrbot.api.platform import (
+    Group,
+    MessageMember,
+    MessageType,
+    Platform,
+    PlatformMetadata,
+    register_platform_adapter,
+)
+from astrbot.core.platform.astr_message_event import MessageSesion
+
+from .golem_client import (
+    DEFAULT_BASE_URL,
+    GolemClient,
+    GolemOutcomeUnknownError,
+    GolemReceipt,
+)
+from .golem_event import GolemMessageEvent
+from .golem_host import (
+    DEFAULT_GROUP_INFO_CACHE_TTL_S,
+    DEFAULT_GROUP_PROFILE_CACHE_TTL_S,
+    GolemHostActions,
+    GolemRevokeUnsupportedError,
+    build_recall_message,
+    parse_revoke_notice,
+    resolve_host_config,
+)
+from .golem_inbound_media import (
+    DEFAULT_CACHE_MAX_BYTES,
+    DEFAULT_CACHE_TTL_S,
+    MEDIA_MESSAGE_TYPES,
+    InboundMediaService,
+    build_rich_message,
+    mention_components,
+    placeholder_for_type,
+)
+from .golem_mapper import (
+    TEXT_MESSAGE_TYPE,
+    build_astrbot_message,
+    parse_inbound,
+    unwrap_string,
+)
+from .golem_members import GolemGroupProfile, GolemMemberDirectory
+from .golem_outbound_media import plan_outbound, send_outbound_plan
+
+DEFAULT_GROUP_CACHE_TTL_S = DEFAULT_GROUP_INFO_CACHE_TTL_S
+MAX_RECEIPTS = 2_000
+
+WECHAT_GOLEM_CONFIG_METADATA: dict[str, dict[str, Any]] = {
+    "base_url": {
+        "description": "Golem Core 地址",
+        "type": "string",
+        "hint": "Golem Core 的 HTTP 地址，默认 http://127.0.0.1:18080。",
+        "show_key": True,
+    },
+    "token": {
+        "description": "接口令牌",
+        "type": "string",
+        "hint": "Core 的 server.token。留空时尝试 token_file；都没有则仅适用于未设 token 的本机 Core。",
+        "secret": True,
+        "show_key": True,
+    },
+    "token_file": {
+        "description": "接口令牌文件",
+        "type": "string",
+        "hint": "token 为空时从这里读取（只读第一行），适合 relaybot 生成的 core-token.txt。",
+        "show_key": True,
+    },
+    "group_info_cache_ttl_s": {
+        "description": "群名缓存秒数",
+        "type": "int",
+        "hint": "缓存入站消息里出现的群名称，供 get_group 兜底使用。0 表示不缓存。",
+        "default": DEFAULT_GROUP_CACHE_TTL_S,
+        "slider": {"min": 0, "max": 3600, "step": 30},
+    },
+    "group_profile_cache_ttl_s": {
+        "description": "群资料缓存秒数",
+        "type": "int",
+        "hint": "群名/成员数/公告/成员表的缓存时间；查询失败固定 60 秒后重试。0 表示每次都重新查。",
+        "default": DEFAULT_GROUP_PROFILE_CACHE_TTL_S,
+        "slider": {"min": 0, "max": 3600, "step": 60},
+    },
+    "download_images": {
+        "description": "是否下载入站图片",
+        "type": "bool",
+        "hint": "关闭后图片和表情只保留 [图片]/[表情] 占位文本，不产生 Image 组件，也不请求 CDN。",
+        "default": True,
+    },
+    "download_voice": {
+        "description": "是否下载入站语音",
+        "type": "bool",
+        "hint": "关闭后不产生 Record 语音气泡；若 transcribe_voice 仍开启，仍会调用 Core 转写接口取文字。",
+        "default": True,
+    },
+    "download_video": {
+        "description": "是否下载入站视频",
+        "type": "bool",
+        "hint": "关闭后视频只保留 [视频] 占位文本，不产生 Video 组件，也不请求 CDN。",
+        "default": True,
+    },
+    "download_files": {
+        "description": "是否下载入站文件",
+        "type": "bool",
+        "hint": "关闭后 appmsg 文件不下载，只保留 [文件] 名称 文本。",
+        "default": True,
+    },
+    "transcribe_voice": {
+        "description": "入站语音自动转文字",
+        "type": "bool",
+        "hint": "收到语音时调用 Core 的语音转写接口，把文字追加到消息链；失败仍保留 [语音] 占位。宿主也配置了 STT 时建议只开一边。",
+        "default": True,
+    },
+    "media_cache_mb": {
+        "description": "入站媒体缓存上限（MB）",
+        "type": "int",
+        "hint": "图片/语音/视频/文件下载到 plugin_data 后占用超过该值时，按最旧文件清理。",
+        "default": DEFAULT_CACHE_MAX_BYTES // (1024 * 1024),
+        "slider": {"min": 64, "max": 10240, "step": 128},
+    },
+    "media_cache_ttl_h": {
+        "description": "入站媒体保留时长（小时）",
+        "type": "int",
+        "hint": "超过该时长的下载文件会被清理；0 表示只按大小清理。",
+        "default": DEFAULT_CACHE_TTL_S // 3600,
+        "slider": {"min": 0, "max": 720, "step": 1},
+    },
+}
+
+WECHAT_GOLEM_DEFAULT_CONFIG: dict[str, Any] = {
+    "base_url": DEFAULT_BASE_URL,
+    "token": "",
+    "token_file": "",
+    "group_info_cache_ttl_s": DEFAULT_GROUP_CACHE_TTL_S,
+    "group_profile_cache_ttl_s": DEFAULT_GROUP_PROFILE_CACHE_TTL_S,
+    "download_images": True,
+    "download_voice": True,
+    "download_video": True,
+    "download_files": True,
+    "transcribe_voice": True,
+    "media_cache_mb": DEFAULT_CACHE_MAX_BYTES // (1024 * 1024),
+    "media_cache_ttl_h": DEFAULT_CACHE_TTL_S // 3600,
+}
+
+
+def _clip(value: Any, limit: int) -> str:
+    text = str(value)
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _raw_shape(raw: dict[str, Any]) -> dict[str, str]:
+    """给首次原报文日志用的字段全貌；正文/source 截断，不含任何令牌。"""
+    shape: dict[str, str] = {}
+    for key, value in raw.items():
+        if key == "content":
+            shape[key] = _clip(unwrap_string(value), 200)
+        elif key == "source":
+            shape[key] = _clip(value, 300)
+        else:
+            shape[key] = _clip(value, 160)
+    return shape
+
+
+@register_platform_adapter(
+    "wechat_golem",
+    "微信（Golem）",
+    default_config_tmpl=WECHAT_GOLEM_DEFAULT_CONFIG,
+    adapter_display_name="微信（Golem）",
+    support_streaming_message=False,
+    config_metadata=WECHAT_GOLEM_CONFIG_METADATA,
+)
+class GolemPlatformAdapter(Platform):
+    def __init__(
+        self,
+        platform_config: dict,
+        platform_settings: dict,
+        event_queue: asyncio.Queue,
+    ) -> None:
+        super().__init__(platform_config, event_queue)
+        self.settings = platform_settings
+        self.host_config = resolve_host_config(platform_config)
+        self.base_url = self.host_config.base_url
+        self.token = self.host_config.token
+        self.token_file = self.host_config.token_file
+        self.group_cache_ttl_s = self.host_config.group_info_cache_ttl_s
+        self.group_profile_cache_ttl_s = (
+            self.host_config.group_profile_cache_ttl_s
+        )
+        self.download_images = self.host_config.download_images
+        self.download_voice = self.host_config.download_voice
+        self.download_video = self.host_config.download_video
+        self.download_files = self.host_config.download_files
+        self.transcribe_voice = bool(
+            platform_config.get("transcribe_voice", True)
+        )
+
+        self.client = GolemClient(
+            adapter_id=str(platform_config.get("id") or "wechat_golem"),
+            base_url=self.base_url,
+            token=self.token,
+            token_file=self.token_file,
+        )
+        self.directory = GolemMemberDirectory(
+            self.client,
+            ttl_s=self.group_profile_cache_ttl_s,
+        )
+        self.host = GolemHostActions(self.client)
+
+        self.metadata = PlatformMetadata(
+            name="wechat_golem",
+            description="微信（Golem）",
+            id=str(self.config.get("id", "wechat_golem")),
+            adapter_display_name="微信（Golem）",
+            support_streaming_message=False,
+            support_proactive_message=True,
+        )
+
+        self.inbound_media = InboundMediaService(
+            self.client,
+            adapter_id=self.meta().id,
+            cache_max_bytes=self._int_config(
+                "media_cache_mb",
+                DEFAULT_CACHE_MAX_BYTES // (1024 * 1024),
+                16,
+            )
+            * 1024
+            * 1024,
+            cache_ttl_s=self._int_config(
+                "media_cache_ttl_h",
+                DEFAULT_CACHE_TTL_S // 3600,
+                0,
+            )
+            * 3600,
+        )
+
+        self._shutdown_event = asyncio.Event()
+        self._account_task: asyncio.Task | None = None
+        self._self_wxid = ""
+        self._receipts: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._group_names: OrderedDict[str, tuple[str, float]] = OrderedDict()
+        self._first_raw_logged = False
+
+    def _int_config(self, key: str, default: int, minimum: int) -> int:
+        try:
+            value = int(self.config.get(key, default))
+        except (TypeError, ValueError):
+            value = default
+        return max(minimum, value)
+
+    # ------------------------------------------------------------ 群名缓存
+
+    def _remember_group_name(self, group_id: str, name: str) -> None:
+        if not group_id or not name or self.group_cache_ttl_s <= 0:
+            return
+        expires_at = time.monotonic() + self.group_cache_ttl_s
+        self._group_names[group_id] = (name, expires_at)
+        self._group_names.move_to_end(group_id)
+        while len(self._group_names) > 500:
+            self._group_names.popitem(last=False)
+
+    def _cached_group_name(self, group_id: str) -> str:
+        entry = self._group_names.get(group_id)
+        if not entry:
+            return ""
+        name, expires_at = entry
+        if expires_at < time.monotonic():
+            self._group_names.pop(group_id, None)
+            return ""
+        return name
+
+    # ------------------------------------------------------- 群信息/成员缓存
+
+    async def _contact_for(self, room_id: str) -> tuple[str, dict[str, str]]:
+        """一次 contact/detail 取群名和成员表；失败返回空值，绝不丢消息。
+
+        真正的缓存与降级逻辑在 :mod:`golem_members`；这里保留旧方法名，
+        避免改动 SSE 消费循环。
+        """
+        return await self.directory.contact_for(room_id)
+
+    async def get_group(self, group_id: str | None = None, **kwargs) -> Group | None:
+        """返回群信息：群名、成员数、成员表（公告暂不放进 Group）。"""
+        resolved = str(group_id or "").strip()
+        if not resolved:
+            return None
+
+        cached_name = self._cached_group_name(resolved)
+        try:
+            profile = await self.directory.group_profile(
+                resolved,
+                fallback_name=cached_name,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 群信息只是增强
+            logger.debug(
+                "wechat_golem(%s): group profile lookup failed (room=%s): %s",
+                self.meta().id,
+                resolved,
+                exc,
+            )
+            profile = GolemGroupProfile(room_id=resolved, name=cached_name)
+
+        members = None
+        if profile.members:
+            members = [
+                MessageMember(user_id=username, nickname=name or None)
+                for username, name in profile.members.items()
+            ]
+        return Group(
+            group_id=resolved,
+            group_name=profile.name or cached_name or None,
+            members=members,
+            member_count=profile.member_count,
+        )
+
+    # ------------------------------------------------------------ 事件入口
+
+    def meta(self) -> PlatformMetadata:
+        return self.metadata
+
+    def create_event(self, message) -> GolemMessageEvent:
+        return GolemMessageEvent(
+            message_str=message.message_str,
+            message_obj=message,
+            platform_meta=self.meta(),
+            session_id=message.session_id,
+            platform=self,
+        )
+
+    def _log_first_raw(self, raw: dict[str, Any]) -> None:
+        if self._first_raw_logged:
+            return
+        self._first_raw_logged = True
+        logger.debug(
+            "wechat_golem(%s): first inbound raw keys=%s shape=%s",
+            self.meta().id,
+            sorted(raw.keys()),
+            _raw_shape(raw),
+        )
+
+    def _commit_recall_notice(self, notice, *, group_name: str = "") -> None:
+        """把入站撤回通知提交成 AstrBot 事件（空消息链 + golem_event 标记）。"""
+        if notice.is_group:
+            resolved_name = notice.room_name or group_name
+            if resolved_name:
+                self._remember_group_name(notice.room_id, resolved_name)
+        message = build_recall_message(
+            notice,
+            self_id=self.meta().id,
+            account_id=self._self_wxid,
+            group_name=group_name or self._cached_group_name(notice.room_id),
+        )
+        if message is None:
+            logger.debug(
+                "wechat_golem(%s): dropped recall notice without session.",
+                self.meta().id,
+            )
+            return
+        logger.debug(
+            "wechat_golem(%s): inbound recall session=%s target=%s operator=%s",
+            self.meta().id,
+            message.session_id,
+            notice.target_message_id,
+            notice.sender_id,
+        )
+        self.commit_event(self.create_event(message))
+
+    def _handle_raw(
+        self,
+        raw: dict[str, Any],
+        *,
+        members: dict[str, str] | None = None,
+        group_name: str = "",
+    ) -> None:
+        self._log_first_raw(raw)
+
+        # Core 没有单独的 sync::recall 事件：撤回通知是 type=10002 的普通
+        # 消息，正文为 <sysmsg type="revokemsg">。必须在 parse_inbound 之前
+        # 识别，否则会被当成不支持的消息类型丢掉。
+        notice = parse_revoke_notice(raw)
+        if notice is not None:
+            self._commit_recall_notice(notice, group_name=group_name)
+            return
+
+        inbound = parse_inbound(raw, members=members)
+        if inbound is None:
+            logger.debug("wechat_golem(%s): skip non-object message.", self.meta().id)
+            return
+
+        if inbound.is_group:
+            resolved_group_name = inbound.room_name or group_name
+            if resolved_group_name:
+                self._remember_group_name(inbound.room_id, resolved_group_name)
+
+        if self._self_wxid and inbound.sender_id == self._self_wxid:
+            # 自己发出的消息会从同步流回显；不把它当成新消息处理。
+            logger.debug(
+                "wechat_golem(%s): skip own message new_id=%s",
+                self.meta().id,
+                inbound.message_id,
+            )
+            return
+
+        if inbound.message_type not in (None, TEXT_MESSAGE_TYPE):
+            logger.debug(
+                "wechat_golem(%s): dropped unsupported inbound type=%s new_id=%s",
+                self.meta().id,
+                inbound.message_type,
+                inbound.message_id,
+            )
+            return
+
+        message = build_astrbot_message(
+            inbound,
+            self_id=self.meta().id,
+            group_name=group_name or self._cached_group_name(inbound.room_id),
+        )
+        if message is None:
+            logger.debug(
+                "wechat_golem(%s): dropped empty inbound new_id=%s",
+                self.meta().id,
+                inbound.message_id,
+            )
+            return
+
+        logger.debug(
+            "wechat_golem(%s): inbound session=%s sender=%s new_id=%s",
+            self.meta().id,
+            message.session_id,
+            message.sender.user_id,
+            message.message_id,
+        )
+        self.commit_event(self.create_event(message))
+
+    async def _handle_inbound(
+        self,
+        raw: dict[str, Any],
+        *,
+        members: dict[str, str] | None = None,
+        group_name: str = "",
+    ) -> None:
+        """异步入站入口：文本保持旧行为，富媒体走下载/降级流程。"""
+        self._log_first_raw(raw)
+
+        # 撤回通知是 type=10002 的普通消息，必须先于 parse_inbound 识别，
+        # 否则会被下面的“不支持类型”分支丢掉。
+        notice = parse_revoke_notice(raw)
+        if notice is not None:
+            self._commit_recall_notice(notice, group_name=group_name)
+            return
+
+        inbound = parse_inbound(raw, members=members)
+        if inbound is None:
+            logger.debug("wechat_golem(%s): skip non-object message.", self.meta().id)
+            return
+
+        if inbound.is_group:
+            resolved_group_name = inbound.room_name or group_name
+            if resolved_group_name:
+                self._remember_group_name(inbound.room_id, resolved_group_name)
+
+        if self._self_wxid and inbound.sender_id == self._self_wxid:
+            logger.debug(
+                "wechat_golem(%s): skip own message new_id=%s",
+                self.meta().id,
+                inbound.message_id,
+            )
+            return
+
+        resolved_group_name = group_name or self._cached_group_name(inbound.room_id)
+
+        if inbound.message_type in (None, TEXT_MESSAGE_TYPE):
+            message = build_astrbot_message(
+                inbound,
+                self_id=self.meta().id,
+                group_name=resolved_group_name,
+            )
+            if message is None:
+                logger.debug(
+                    "wechat_golem(%s): dropped empty inbound new_id=%s",
+                    self.meta().id,
+                    inbound.message_id,
+                )
+                return
+            mentions = mention_components(
+                inbound,
+                members,
+                self_id=self.meta().id,
+                self_wxid=self._self_wxid,
+            )
+            if mentions:
+                message.message = [*mentions, *message.message]
+        elif inbound.message_type in MEDIA_MESSAGE_TYPES:
+            try:
+                message = await build_rich_message(
+                    inbound,
+                    self_id=self.meta().id,
+                    self_wxid=self._self_wxid,
+                    members=members,
+                    media=self.inbound_media,
+                    voice_transcribe=self.transcribe_voice,
+                    download_images=self.download_images,
+                    download_voice=self.download_voice,
+                    download_video=self.download_video,
+                    download_files=self.download_files,
+                    group_name=resolved_group_name,
+                )
+            except Exception as exc:  # noqa: BLE001 - 解析异常也不能丢事件
+                logger.exception(
+                    "wechat_golem(%s): rich inbound failed, degrading to "
+                    "placeholder (new_id=%s): %s",
+                    self.meta().id,
+                    inbound.message_id,
+                    exc,
+                )
+                placeholder = placeholder_for_type(inbound.message_type)
+                message = build_astrbot_message(
+                    replace(
+                        inbound,
+                        message_type=TEXT_MESSAGE_TYPE,
+                        content=placeholder,
+                    ),
+                    self_id=self.meta().id,
+                    group_name=resolved_group_name,
+                )
+                if message is not None:
+                    message.message = [
+                        *mention_components(
+                            inbound,
+                            members,
+                            self_id=self.meta().id,
+                            self_wxid=self._self_wxid,
+                        ),
+                        Plain(placeholder),
+                    ]
+        else:
+            logger.debug(
+                "wechat_golem(%s): dropped unsupported inbound type=%s new_id=%s",
+                self.meta().id,
+                inbound.message_type,
+                inbound.message_id,
+            )
+            return
+
+        if message is None:
+            logger.debug(
+                "wechat_golem(%s): dropped empty inbound new_id=%s",
+                self.meta().id,
+                inbound.message_id,
+            )
+            return
+
+        logger.debug(
+            "wechat_golem(%s): inbound session=%s sender=%s new_id=%s type=%s",
+            self.meta().id,
+            message.session_id,
+            message.sender.user_id,
+            message.message_id,
+            inbound.message_type,
+        )
+        self.commit_event(self.create_event(message))
+
+    # ------------------------------------------------------------ 发送
+
+    def _record_receipt(self, receipt: GolemReceipt) -> None:
+        """保存 new_id -> {client_id, create_time}，供 P1 撤回使用。"""
+        key = str(receipt.new_id or receipt.core_id or "")
+        if not key:
+            return
+        self._receipts[key] = {
+            "client_id": receipt.client_id,
+            "create_time": receipt.create_time,
+            "server_time": receipt.server_time,
+        }
+        self._receipts.move_to_end(key)
+        while len(self._receipts) > MAX_RECEIPTS:
+            self._receipts.popitem(last=False)
+
+    async def send_by_session(
+        self,
+        session: MessageSesion,
+        message_chain: MessageChain,
+    ) -> None:
+        """按可持久化 session 直接发送；Golem 的 receiver 就是 session_id。
+
+        纯文本链仍是一次 ``/api/message/text``；图片/语音/视频/文件、引用
+        和群聊 @ 由 ``golem_outbound_media`` 拆分后逐段发送。全部段都失败
+        时才向上抛异常，避免上层重试把已发成功的内容再发一遍。
+        """
+        receiver = str(session.session_id or "").strip()
+        if not receiver:
+            logger.warning(
+                "wechat_golem(%s): send skipped, empty session_id.",
+                self.meta().id,
+            )
+            return
+
+        is_group = (
+            session.message_type == MessageType.GROUP_MESSAGE
+            or receiver.endswith("@chatroom")
+        )
+        plan = plan_outbound(
+            message_chain.chain,
+            is_group=is_group,
+            self_id=self.meta().id,
+            self_wxid=self._self_wxid,
+        )
+        if plan.unsupported:
+            logger.debug(
+                "wechat_golem(%s): dropped unsupported outbound components: %s",
+                self.meta().id,
+                ", ".join(plan.unsupported),
+            )
+        if plan.empty:
+            logger.warning(
+                "wechat_golem(%s): send skipped, no sendable content (receiver=%s).",
+                self.meta().id,
+                receiver,
+            )
+            return
+
+        await send_outbound_plan(
+            self.client,
+            receiver,
+            plan,
+            log_prefix=f"wechat_golem({self.meta().id})",
+            record_receipt=self._record_receipt,
+        )
+        await super().send_by_session(session, message_chain)
+
+    async def start_typing(self, receiver: str) -> None:
+        receiver = str(receiver or "").strip()
+        if not receiver:
+            return
+        try:
+            await self.client.start_typing(receiver)
+        except Exception as exc:  # noqa: BLE001 - 输入状态失败不影响消息
+            logger.debug(
+                "wechat_golem(%s): start typing failed (receiver=%s): %s",
+                self.meta().id,
+                receiver,
+                exc,
+            )
+
+    async def stop_typing(self, receiver: str) -> None:
+        receiver = str(receiver or "").strip()
+        if not receiver:
+            return
+        try:
+            await self.client.stop_typing(receiver)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "wechat_golem(%s): stop typing failed (receiver=%s): %s",
+                self.meta().id,
+                receiver,
+                exc,
+            )
+
+    # ------------------------------------------------------- 撤回 / 拍一拍
+
+    async def send_pat(self, receiver: str, target: str) -> None:
+        """发送拍一拍：``Poke`` 组件最终落到 ``POST /api/message/pat``。"""
+        receiver = str(receiver or "").strip()
+        target = str(target or "").strip()
+        platform_id = str(self.meta().id or "").strip()
+        if (
+            platform_id
+            and target
+            and target.casefold() == platform_id.casefold()
+        ):
+            # 入站 At/Poke 可能带平台实例 ID；Core 只认 wxid。
+            if self._self_wxid.strip():
+                target = self._self_wxid.strip()
+            else:
+                logger.debug(
+                    "wechat_golem(%s): skip pat for platform self_id=%s "
+                    "because the login wxid is unknown.",
+                    self.meta().id,
+                    target,
+                )
+                return
+        if not receiver or not target:
+            logger.warning(
+                "wechat_golem(%s): pat skipped, receiver=%r target=%r",
+                self.meta().id,
+                receiver,
+                target,
+            )
+            return
+        try:
+            await self.host.pat(receiver, target)
+        except GolemOutcomeUnknownError as exc:
+            logger.error(
+                "wechat_golem(%s): pat outcome unknown (receiver=%s target=%s): %s",
+                self.meta().id,
+                receiver,
+                target,
+                exc,
+            )
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "wechat_golem(%s): pat failed (receiver=%s target=%s): %s",
+                self.meta().id,
+                receiver,
+                target,
+                exc,
+            )
+            raise
+        logger.debug(
+            "wechat_golem(%s): patted target=%s receiver=%s",
+            self.meta().id,
+            target,
+            receiver,
+        )
+
+    async def revoke_message(self, receiver: str, message_id: str) -> None:
+        """撤回自己发出的消息。
+
+        只认本适配器自己保存的发送回执（``new_id -> client_id/create_time``），
+        不给调用方任意指定回执的机会，避免撤回别人的消息。
+        """
+        receiver = str(receiver or "").strip()
+        key = str(message_id or "").strip()
+        if not receiver or not key:
+            raise GolemRevokeUnsupportedError(
+                "revoke needs receiver and message_id"
+            )
+        receipt = self._receipts.get(key) or {}
+        client_id = receipt.get("client_id") or ""
+        create_time = receipt.get("create_time") or receipt.get("server_time") or 0
+        try:
+            await self.host.revoke(
+                receiver,
+                key,
+                client_id=client_id,
+                create_time=create_time,
+            )
+        except GolemRevokeUnsupportedError as exc:
+            logger.warning(
+                "wechat_golem(%s): cannot revoke message %s (receiver=%s): %s",
+                self.meta().id,
+                key,
+                receiver,
+                exc,
+            )
+            raise
+        except GolemOutcomeUnknownError as exc:
+            logger.error(
+                "wechat_golem(%s): revoke outcome unknown, NOT retrying "
+                "(receiver=%s message=%s): %s",
+                self.meta().id,
+                receiver,
+                key,
+                exc,
+            )
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "wechat_golem(%s): revoke failed (receiver=%s message=%s): %s",
+                self.meta().id,
+                receiver,
+                key,
+                exc,
+            )
+            raise
+        logger.debug(
+            "wechat_golem(%s): revoked message=%s receiver=%s",
+            self.meta().id,
+            key,
+            receiver,
+        )
+
+    # ------------------------------------------------------------ 生命周期
+
+    async def _refresh_account_loop(self) -> None:
+        """定期探测登录账号，用于过滤自己消息的回显。"""
+        while not self._shutdown_event.is_set():
+            if not self._self_wxid:
+                try:
+                    status = await self.client.get_login_status()
+                    if status.username:
+                        self._self_wxid = status.username
+                        logger.info(
+                            "wechat_golem(%s): account=%s online=%s",
+                            self.meta().id,
+                            status.username,
+                            status.online,
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(
+                        "wechat_golem(%s): login status probe failed: %s",
+                        self.meta().id,
+                        exc,
+                    )
+            try:
+                await asyncio.wait_for(self._shutdown_event.wait(), timeout=60)
+            except TimeoutError:
+                pass
+
+    async def run(self) -> None:
+        logger.info(
+            "wechat_golem(%s): starting, core=%s",
+            self.meta().id,
+            self.base_url,
+        )
+        self._account_task = asyncio.create_task(self._refresh_account_loop())
+        try:
+            async for raw in self.client.stream_messages():
+                if self._shutdown_event.is_set():
+                    break
+                probe = parse_inbound(raw)
+                members = None
+                group_name = ""
+                if probe is not None and probe.is_group:
+                    # 一次 contact/detail 同时取群名和成员表，用于解析
+                    # zhangsan/example_user 这类非 wxid 发送人；失败时退化为
+                    # 空表，消息照常按旧规则处理。
+                    group_name, members = await self._contact_for(probe.room_id)
+                await self._handle_inbound(
+                    raw,
+                    members=members,
+                    group_name=group_name,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.exception(
+                "wechat_golem(%s): run failed: %s",
+                self.meta().id,
+                exc,
+            )
+        finally:
+            if self._account_task is not None:
+                self._account_task.cancel()
+                try:
+                    await self._account_task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
+                self._account_task = None
+            await self.client.close()
+
+    async def terminate(self) -> None:
+        self._shutdown_event.set()
+        if self._account_task is not None:
+            self._account_task.cancel()
+            self._account_task = None
+        await self.client.close()
+
+    def get_stats(self) -> dict:
+        stats = super().get_stats()
+        stats["wechat_golem"] = {
+            "base_url": self.base_url,
+            "token_configured": bool(self.client.token),
+            "account": self._self_wxid,
+            "receipts": len(self._receipts),
+            "group_names": len(self._group_names),
+            "directory": self.directory.stats(),
+            "media": {
+                "download_images": self.download_images,
+                "download_voice": self.download_voice,
+                "download_video": self.download_video,
+                "download_files": self.download_files,
+                "transcribe_voice": self.transcribe_voice,
+                "cache_max_mb": self._int_config(
+                    "media_cache_mb",
+                    DEFAULT_CACHE_MAX_BYTES // (1024 * 1024),
+                    16,
+                ),
+                "cache_ttl_h": self._int_config(
+                    "media_cache_ttl_h",
+                    DEFAULT_CACHE_TTL_S // 3600,
+                    0,
+                ),
+            },
+        }
+        return stats

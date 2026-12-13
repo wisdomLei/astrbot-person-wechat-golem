@@ -1,0 +1,10 @@
+{
+  "id": 11,
+  "new_id": 12,
+  "content": {"value": "你好"},
+  "sender": {"username": "wxid_s"},
+  "receiver": {"username": "123@chatroom"},
+  "receiver_name": "测试群",
+  "type": 1,
+  "create_time": 1700000000
+}

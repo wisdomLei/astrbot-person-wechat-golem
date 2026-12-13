@@ -1,0 +1,17 @@
+{
+  "sender": {
+    "value": "wxid_sender"
+  },
+  "receiver": {
+    "value": "wxid_bot"
+  },
+  "room_id": "123@chatroom",
+  "room_name": "测试群",
+  "create_time": 1700000000,
+  "id": 1003,
+  "new_id": 2003,
+  "type": 47,
+  "content": {
+    "value": "wxid_sender:\n<msg><emoji fromusername=\"wxid_sender\" tousername=\"123@chatroom\" type=\"2\" idbuffer=\"media:0_0\" md5=\"e052e025\" len=\"100194\" productid=\"com.tencent.xin.emoticon.person.stiker_1\" cdnurl=\"http://cdn.example.com/emoji.gif?m=e052e025&amp;filekey=abc\" encrypturl=\"http://cdn.example.com/encrypt.gif?m=e052e025&amp;filekey=abc\" /></msg>"
+  }
+}
