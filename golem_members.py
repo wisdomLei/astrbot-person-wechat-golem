@@ -345,6 +345,13 @@ class GolemMemberDirectory:
         _, members = await self.contact_for(room_id)
         return members
 
+    def cached_member_table(self, room_id: str) -> dict[str, str]:
+        """只读缓存里的成员表，不发起请求（供同步入口使用）。"""
+        entry = self._fresh((room_id or "").strip())
+        if entry is None:
+            return {}
+        return dict(entry.profile.members)
+
     @staticmethod
     def _with_fallback(
         profile: GolemGroupProfile, fallback_name: str

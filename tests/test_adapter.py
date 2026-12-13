@@ -246,6 +246,55 @@ class InboundRecallTests(unittest.TestCase):
         self.assertEqual(event.get_session_id(), "wxid_friend")
         self.assertEqual(event.get_recall_notice()["target_message_id"], "1234")
 
+    def test_group_recall_operator_comes_from_content_prefix(self) -> None:
+        # 线上形状：sender 是房间号，撤回人在正文前缀里。
+        adapter, queue = make_adapter()
+        adapter._handle_raw(
+            {
+                "id": 7,
+                "new_id": 8,
+                "type": 10002,
+                "sender": {"value": "456@chatroom"},
+                "receiver": {"value": "wxid_bot"},
+                "content": {
+                    "value": "wxid_sender:\n"
+                    '<sysmsg type="revokemsg"><revokemsg>'
+                    "<newmsgid>456000000000000001</newmsgid>"
+                    '<replacemsg><![CDATA["张三" 撤回了一条消息]]></replacemsg>'
+                    "</revokemsg></sysmsg>"
+                },
+            }
+        )
+        event = queue.get_nowait()
+        self.assertEqual(event.get_sender_id(), "wxid_sender")
+        self.assertEqual(event.get_session_id(), "456@chatroom")
+        marker = event.message_obj.raw_message["golem_event"]
+        self.assertEqual(marker["operator_id"], "wxid_sender")
+        self.assertEqual(marker["target_message_id"], "456000000000000001")
+
+    def test_group_recall_alias_uses_members_table(self) -> None:
+        adapter, queue = make_adapter()
+        adapter._handle_raw(
+            {
+                "id": 9,
+                "new_id": 10,
+                "type": 10002,
+                "sender": {"value": "123@chatroom"},
+                "receiver": {"value": "wxid_bot"},
+                "content": {
+                    "value": "张三:\n"
+                    '<sysmsg type="revokemsg"><revokemsg>'
+                    "<newmsgid>42</newmsgid>"
+                    "<replacemsg><![CDATA[撤回了一条消息]]></replacemsg>"
+                    "</revokemsg></sysmsg>"
+                },
+            },
+            members={"wxid_alei": "张三"},
+        )
+        event = queue.get_nowait()
+        self.assertEqual(event.get_sender_id(), "wxid_alei")
+        self.assertEqual(event.get_session_id(), "123@chatroom")
+
     def test_revoke_without_target_id_is_dropped(self) -> None:
         adapter, queue = make_adapter()
         adapter._handle_raw(

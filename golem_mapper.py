@@ -191,7 +191,7 @@ def _fallback_message_id(raw: Mapping[str, Any]) -> str:
     return "raw:" + hashlib.sha256(encoded).hexdigest()[:16]
 
 
-def _member_name(info: Any) -> str:
+def member_name(info: Any) -> str:
     """成员列表里的显示名：字符串直接用，对象优先群名片再昵称。"""
     if isinstance(info, str):
         return info.strip()
@@ -270,13 +270,13 @@ def parse_inbound(
         elif sender_id and candidate == sender_id:
             content = prefix_rest
             if member_info is not None and not sender_name:
-                sender_name = _member_name(member_info)
+                sender_name = member_name(member_info)
         elif candidate.lower().startswith("wxid_"):
             content = prefix_rest
             if not sender_id:
                 sender_id = candidate
             if member_info is not None and not sender_name:
-                sender_name = _member_name(member_info)
+                sender_name = member_name(member_info)
         elif member_info is not None:
             # 非 wxid 的成员 username 只有和成员列表精确匹配时才当身份；
             # 不能把任意 "xxx:" 前缀都当发送人。
@@ -284,7 +284,7 @@ def parse_inbound(
             if not sender_id:
                 sender_id = candidate
             if not sender_name:
-                sender_name = _member_name(member_info) or candidate
+                sender_name = member_name(member_info) or candidate
         elif looks_like_bridge_account(candidate):
             # 桥接账号只能当显示名，不能当身份（避免误授权）。
             content = prefix_rest
