@@ -289,10 +289,10 @@ class InboundRecallTests(unittest.TestCase):
                     "</revokemsg></sysmsg>"
                 },
             },
-            members={"wxid_alei": "张三"},
+            members={"wxid_owner": "张三"},
         )
         event = queue.get_nowait()
-        self.assertEqual(event.get_sender_id(), "wxid_alei")
+        self.assertEqual(event.get_sender_id(), "wxid_owner")
         self.assertEqual(event.get_session_id(), "123@chatroom")
 
     def test_revoke_without_target_id_is_dropped(self) -> None:

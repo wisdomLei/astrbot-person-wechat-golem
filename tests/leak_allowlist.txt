@@ -1,0 +1,27 @@
+# 允许出现在仓库里的占位符清单（由 tools/check_no_leaks.py 读取）
+#
+# 规则：仓库里出现的 wxid_xxx / NNN@chatroom 必须在这一份清单里，
+# 否则 check_no_leaks 失败（pre-commit 会拦截提交）。
+#
+# 真实标识一律不要登记进这里：fixture 里要用合成的值，
+# 调试用的真实 payload 只放在本机未跟踪的目录，不进仓库。
+#
+# 新增占位符时：先确认它是编造的（不是任何真实账号/群），再加到下面。
+wxid_sender
+wxid_bot
+wxid_zhangsan
+wxid_owner
+wxid_friend
+wxid_target
+wxid_self
+wxid_other
+wxid_member
+wxid_test
+wxid_a
+wxid_b
+wxid_c
+wxid_x
+wxid_s
+wxid_xxx
+wxid_only
+wxid_legacy

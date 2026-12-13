@@ -1,0 +1,30 @@
+#!/bin/sh
+# 提交前扫描：不允许真实 wxid / 群 id / 本机用户目录进入仓库。
+#
+# 启用方式（每个 clone 做一次）：
+#   git config core.hooksPath .githooks
+#
+# 脚本用标准的 python 跑，不依赖虚拟环境和 AstrBot。
+set -u
+
+PY=""
+for candidate in python python3 py; do
+  if command -v "$candidate" >/dev/null 2>&1; then
+    PY="$candidate"
+    break
+  fi
+done
+
+if [ -z "$PY" ]; then
+  echo "pre-commit: 找不到 python，跳过敏感标识检查（建议装一个 python3）" >&2
+  exit 0
+fi
+
+if ! "$PY" tools/check_no_leaks.py --staged; then
+  echo "" >&2
+  echo "提交被拦截：上面列出的疑似真实标识需要替换成占位符；" >&2
+  echo "确属编造占位符的，登记到 tests/leak_allowlist.txt 再提交。" >&2
+  exit 1
+fi
+
+exit 0

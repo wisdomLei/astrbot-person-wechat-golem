@@ -232,6 +232,20 @@ C:\path\to\astrbot-person\AstrBot\.venv\Scripts\python.exe -m unittest discover 
 
 没有 pytest 也能跑；有 pytest 时同目录 `python -m pytest . -v`（需同样设置 `PYTHONPATH`）。
 
+### 测试数据与敏感标识
+
+fixture 里的账号、群 id、昵称一律**手写合成值**：调试时贴进测试的真实报文，必须先把
+wxid、群号、昵称、消息 id 换掉再提交。真实 payload 只放在本机未跟踪的目录，不进仓库。
+
+仓库带一道自动检查：`tools/check_no_leaks.py` 扫描所有已跟踪文本文件，出现
+allowlist（`tests/leak_allowlist.txt`）之外的 `wxid_xxx`、`NNN@chatroom` 或
+`C:\Users\<名字>` 路径就失败。`tests/test_no_leaks.py` 让它随正常测试一起跑；
+想让它拦在提交前，每个 clone 执行一次：
+
+```powershell
+git config core.hooksPath .githooks
+```
+
 ## 排查：看哪行日志
 
 | 现象 | 日志关键字 |
