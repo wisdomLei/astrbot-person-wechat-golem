@@ -14,8 +14,8 @@
 约束：
 
 * 只读，不写、不迁移、不新增第二份消息存储；
-* 归档插件未安装、未启用、目录不存在、文件损坏时一律返回 ``None``，
-  绝不让撤回事件失败；
+* 归档插件未安装、未启用、目录不存在、文件损坏、权限不足或配置损坏时一律
+  返回 ``None``，绝不让撤回/引用回查失败，也不会替未安装的插件创建目录；
 * 先扫当前会话近几天，再按需扫其他会话近一天，并有文件数/行数/字节/耗时上限。
 """
 
@@ -100,11 +100,25 @@ def _plugin_data_dir(plugin_name: str) -> Path | None:
     except Exception:  # noqa: BLE001 - 宿主结构不同就尝试下一套推法
         pass
     try:
+        # 旧宿主的 StarTools.get_data_dir 会顺手 mkdir。这里只借它定位
+        # plugin_data 根（用本插件自己的目录，最多建自己的目录），
+        # 再拼出其它插件名，绝不替未安装的 message_archive /
+        # memory_person 创建目录。
         from astrbot.api.star import StarTools
 
-        return Path(StarTools.get_data_dir(plugin_name))
+        own_data = Path(StarTools.get_data_dir("wechat_golem"))
+        return own_data.parent / plugin_name
     except Exception:  # noqa: BLE001 - 未安装/未加载时静默降级
         return None
+
+
+def _is_dir(path: Path | None) -> bool:
+    if path is None:
+        return False
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
 
 
 def _memory_plugin_data_dir() -> Path | None:
@@ -125,7 +139,7 @@ def _read_plugin_config(plugin_data: Path, plugin_name: str) -> dict[str, Any]:
     )
     try:
         value = json.loads(config_path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
     return value if isinstance(value, dict) else {}
 
@@ -174,18 +188,32 @@ def archive_messages_root() -> Path | None:
     candidates.append(plugin_data / "messages")
     candidates.append(plugin_data / "memory" / "messages")
     for candidate in candidates:
-        try:
-            if candidate.is_dir():
-                return candidate
-        except OSError:
-            continue
+        if _is_dir(candidate):
+            return candidate
     return None
 
 
 def archive_forward_records_root() -> Path | None:
-    """推导归档侧转发索引目录 ``<message_archive data_dir>/forward_records``。"""
+    """返回可用的归档侧转发索引目录 ``<message_archive data_dir>/forward_records``。
+
+    只有能判断 ``message_archive`` 已安装时才返回归档目录：
+
+    * ``<data>/plugin_data/message_archive`` 插件数据目录存在；
+    * 或归档配置里的 ``data_dir`` 指向的目录已经存在。
+
+    未安装/未初始化时返回 ``None``，调用方应改用适配器自己的
+    ``plugin_data/wechat_golem/forward_records``，避免替一个没装的插件
+    建出空的 ``plugin_data/message_archive/`` 目录。
+    """
+    plugin_data = _plugin_data_dir(ARCHIVE_PLUGIN_NAME)
+    if plugin_data is None:
+        return None
     root = archive_data_root()
-    return root / "forward_records" if root is not None else None
+    if root is None:
+        return None
+    if _is_dir(plugin_data) or _is_dir(root):
+        return root / "forward_records"
+    return None
 
 
 def legacy_forward_records_root() -> Path | None:
@@ -225,18 +253,23 @@ def memory_messages_root() -> Path | None:
     candidates.append(plugin_data / "messages")
 
     for candidate in candidates:
-        try:
-            if candidate.is_dir():
-                return candidate
-        except OSError:
-            continue
+        if _is_dir(candidate):
+            return candidate
     return None
+
+
+def _same_path(left: Path, right: Path) -> bool:
+    try:
+        return left.resolve() == right.resolve()
+    except (OSError, RuntimeError):
+        return left == right
 
 
 def message_roots() -> list[tuple[str, Path]]:
     """返回按优先级排列的只读消息根目录 ``[(source, path), ...]``。
 
     message_archive 归档优先；旧 memory_person 副本仅作兼容回退。
+    两个插件都没装/目录都不存在时返回空列表。
     """
     roots: list[tuple[str, Path]] = []
     archive_root = archive_messages_root()
@@ -244,7 +277,7 @@ def message_roots() -> list[tuple[str, Path]]:
         roots.append((ARCHIVE_SOURCE, archive_root))
     memory_root = memory_messages_root()
     if memory_root is not None and (
-        archive_root is None or memory_root.resolve() != archive_root.resolve()
+        archive_root is None or not _same_path(memory_root, archive_root)
     ):
         roots.append((RECALL_SOURCE, memory_root))
     return roots
@@ -272,7 +305,7 @@ def _local_days(now: datetime | None, count: int) -> list[str]:
 
 
 def _iter_records(path: Path, deadline: float) -> Iterator[Mapping[str, Any]]:
-    """逐行读 JSONL；坏行、空行、非对象行直接跳过。"""
+    """逐行读 JSONL；坏行、空行、非对象行、读失败都直接跳过。"""
     try:
         if path.stat().st_size > MAX_FILE_BYTES:
             return
@@ -280,21 +313,25 @@ def _iter_records(path: Path, deadline: float) -> Iterator[Mapping[str, Any]]:
     except OSError:
         return
 
-    with handle:
-        for index, line in enumerate(handle, 1):
-            if index > MAX_LINES_PER_FILE:
-                break
-            if index % 1024 == 0 and time.monotonic() > deadline:
-                break
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                record = json.loads(line)
-            except (TypeError, ValueError):
-                continue
-            if isinstance(record, dict):
-                yield record
+    try:
+        with handle:
+            for index, line in enumerate(handle, 1):
+                if index > MAX_LINES_PER_FILE:
+                    break
+                if index % 1024 == 0 and time.monotonic() > deadline:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except (TypeError, ValueError, RecursionError):
+                    continue
+                if isinstance(record, dict):
+                    yield record
+    except OSError:
+        # 读盘中途出错（权限变化、设备断开等）按文件剩余内容不可读处理。
+        return
 
 
 def _normalize_target_ids(target_ids: str | Sequence[str]) -> tuple[str, ...]:
@@ -371,9 +408,15 @@ def _lookup_record_with_source(
         return None
 
     if root is not None:
-        roots = [(source or RECALL_SOURCE, Path(root))]
+        try:
+            roots = [(source or RECALL_SOURCE, Path(root))]
+        except (TypeError, ValueError):
+            return None
     else:
-        roots = message_roots()
+        try:
+            roots = message_roots()
+        except Exception:  # noqa: BLE001 - 宿主路径推导异常时按不可用降级
+            roots = []
     if not roots:
         return None
 
@@ -387,11 +430,17 @@ def _lookup_record_with_source(
             if files_opened >= MAX_FILES or time.monotonic() > deadline:
                 return None
             path = directory / f"{day}.jsonl"
-            if path in seen or not path.is_file():
+            try:
+                if path in seen or not path.is_file():
+                    continue
+            except OSError:
                 continue
             seen.add(path)
             files_opened += 1
-            record = _match_file(path, targets, deadline)
+            try:
+                record = _match_file(path, targets, deadline)
+            except OSError:
+                record = None
             if record is not None:
                 return record
         return None

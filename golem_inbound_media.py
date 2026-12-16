@@ -484,6 +484,8 @@ class ParsedInbound:
     mentions: list[tuple[str, str]] = field(default_factory=list)
     record_images: tuple[MediaSpec, ...] = ()
     """合并转发记录里的图片条目（渲染文本仍保留 ``[图片]`` 占位）。"""
+    is_forward_record: bool = False
+    """本条入站是合并转发卡片（appmsg type=19），供写转发索引判断。"""
     skip: bool = False
     """整条消息都应被丢弃（例如 appmsg type=74 的文件上传通知）。"""
 
@@ -1715,6 +1717,7 @@ def _parse_appmsg(
             media=[],
             quote=quote,
             record_images=record_images,
+            is_forward_record=True,
         )
 
     if app is not None:
@@ -2025,21 +2028,30 @@ class InboundMediaService:
     ) -> None:
         self.client = client
         self.adapter_id = adapter_id
-        self.root = Path(root) if root else Path(
-            get_astrbot_plugin_data_path()
-        ) / "wechat_golem" / "inbound"
+        if root:
+            self.root = Path(root)
+        else:
+            try:
+                plugin_data = Path(get_astrbot_plugin_data_path())
+            except Exception:  # noqa: BLE001 - 宿主未就绪时退回当前目录下的 data
+                plugin_data = Path.cwd() / "data" / "plugin_data"
+            self.root = plugin_data / "wechat_golem" / "inbound"
         self.cache_max_bytes = max(1, int(cache_max_bytes))
         self.cache_ttl_s = max(0, int(cache_ttl_s))
         self._last_prune = 0.0
         # 索引不能放进 inbound 目录：prune() 会按 TTL 删除那里的一切文件。
-        # 默认写入 message_archive 归档目录（跟随其 data_dir 配置），读取时
-        # 回退旧 wechat_golem/forward_records 路径兼容旧数据。
+        # 装了 message_archive（插件数据目录/配置的数据目录存在）时默认写入
+        # 归档目录并回退读旧 wechat_golem/forward_records；没装时直接写适配器
+        # 自己的 wechat_golem/forward_records，不替未安装的插件建目录。
         legacy_root = self.root.parent / "forward_records"
         if forward_index_root:
             index_root = Path(forward_index_root)
             fallback_roots: list[Path] = []
         else:
-            archive_root = archive_forward_records_root()
+            try:
+                archive_root = archive_forward_records_root()
+            except Exception:  # noqa: BLE001 - 目录探测失败按未安装降级
+                archive_root = None
             if archive_root is not None and archive_root != legacy_root:
                 index_root = archive_root
                 fallback_roots = [legacy_root]
@@ -2511,12 +2523,13 @@ async def _resolve_quoted_forward_text(
 
     回查优先级：
 
-    1. 转发索引（默认写入 ``message_archive`` 的
-       ``forward_records/<hex(scope)>.json``，读取时回退旧
-       ``wechat_golem/forward_records`` 路径）：入站时写入的渲染文本 +
-       图片元数据，文本和图片一次拿全；
-    2. ``message_archive`` 归档（回退旧 ``memory_person`` 副本）：兼容本功能
-       上线前收到的转发（索引里没有这些旧消息）。
+    1. 适配器自己的转发索引：装了 ``message_archive`` 时写归档数据目录
+       ``forward_records/<hex(scope)>.json``（读时回退
+       ``wechat_golem/forward_records``）；没装时直接写
+       ``wechat_golem/forward_records``。入站时写入渲染文本 + 图片元数据，
+       文本和图片一次拿全；未装归档插件时也能独立工作；
+    2. ``message_archive`` 归档（回退旧 ``memory_person`` 副本）：索引未命中时
+       只读反查文本，兼容本功能上线前收到的转发；未安装时查不到就静默保持占位。
 
     微信的引用副本里 ``<recorditem>`` 可能为空，只留下 ``[聊天记录] 标题``；
     命中后替换引用正文，并把图片 Spec 追加进 ``QuoteInfo.media``，随后由
@@ -2780,6 +2793,7 @@ async def build_rich_message(
     # 合并转发记录里的图片：正文里的 `[图片]` 占位保持原位，Image 组件
     # 按记录顺序附在正文之后；下载失败只打 WARNING 并保留占位。
     record_specs = list(parsed.record_images[:image_limit]) if download_images else []
+    indexed_specs: list[MediaSpec] = []
     if parsed.record_images and image_limit > 0:
         if len(parsed.record_images) > image_limit:
             logger.warning(
@@ -2790,7 +2804,6 @@ async def build_rich_message(
                 image_limit,
                 inbound.message_id,
             )
-        indexed_specs: list[MediaSpec] = []
         for position, spec in enumerate(record_specs, 1):
             try:
                 component = await media.materialize(
@@ -2829,9 +2842,12 @@ async def build_rich_message(
                 replace(spec, local_path=local_path) if local_path else spec
             )
 
-        # 入站时把文本 + 图片元数据写进插件自己的小索引；引用场景按
-        # svrid/newid 回查，不必依赖 memory_person，也不受内存缓存影响。
-        # 即使图片全部下载失败也照写：引用时可以再试一次 CDN。
+    # 入站时把文本 + 图片元数据写进插件自己的小索引；引用场景按
+    # svrid/newid 回查，不必依赖 memory_person，也不受内存缓存影响。
+    # 纯文本记录、关闭图片下载或 forward_record_max_images=0 时也要写
+    # 文本索引，这样引用回查不依赖 message_archive 也能补全正文。
+    # 即使图片全部下载失败也照写：引用时可以再试一次 CDN。
+    if parsed.is_forward_record and forward_record_render:
         scope = _scope_for_inbound(inbound, self_id)
         if scope:
             try:

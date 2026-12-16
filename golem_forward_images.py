@@ -12,12 +12,16 @@
 * 每个图片条目的 CDN 下载标识（``cdndataurl/cdndatakey`` 等），
   以及下载成功后落盘的本地路径。
 
-索引按 ``scope`` 分文件，写入 ``message_archive`` 自有的归档数据目录::
+索引按 ``scope`` 分文件。优先位置取决于是否安装了 ``message_archive``：
 
-    <message_archive data_dir>/forward_records/<hex(scope)>.json
+* 已安装 ``message_archive``（其插件数据目录或配置的 ``data_dir`` 存在）时，
+  写入归档数据目录 ``<message_archive data_dir>/forward_records/<hex(scope)>.json``，
+  读取时回退 ``wechat_golem/forward_records`` 兼容旧数据；
+* 未安装时直接写入适配器自己的
+  ``<plugin_data>/wechat_golem/forward_records/<hex(scope)>.json``，不会替
+  没装的插件新建 ``plugin_data/message_archive/`` 目录。
 
-读取时优先归档目录，找不到再回退旧 ``wechat_golem/forward_records`` 目录
-（写入失败时才尝试回退写旧目录，读取/写入失败都不影响入站事件）。文件是
+写入失败时才尝试回退写下一候选目录；读取/写入失败都不影响入站事件。文件是
 「读-改-写 + 原子替换」，每个 scope 有条目数、字节数和保留时长三重上限；
 只保存文本和下载标识，不保存原始 XML，也不依赖其它插件 import。
 """
@@ -224,7 +228,7 @@ class ForwardImageIndex:
                 )
                 return {}
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return {}
         if not isinstance(raw, Mapping):
             return {}
@@ -300,8 +304,7 @@ class ForwardImageIndex:
         body = _text(text, FORWARD_INDEX_MAX_TEXT_CHARS)
         if not payload_images and not body:
             return False
-        path = self._path_for(scope_text)
-        if path is None:
+        if self._path_for(scope_text) is None:
             return False
         now = float(timestamp if timestamp is not None else self._clock())
 
@@ -311,6 +314,7 @@ class ForwardImageIndex:
                 target = self._path_for_root(root, scope_text)
                 if target is None:
                     continue
+                temp: Path | None = None
                 try:
                     entries = self._load(target)
                     # 同一个消息可能因重投递重复入站：任何候选 id 命中旧条目
@@ -339,6 +343,11 @@ class ForwardImageIndex:
                     return True
                 except Exception as exc:  # noqa: BLE001 - 索引绝不能影响入站
                     last_error = exc
+                    if temp is not None:
+                        try:
+                            temp.unlink()
+                        except OSError:
+                            pass
                     continue
             if last_error is not None:
                 logger.warning(

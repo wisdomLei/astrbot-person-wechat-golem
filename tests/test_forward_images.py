@@ -469,7 +469,7 @@ class ForwardRecordImageDownloadTests(_Base):
         # 上限之外的图片在正文里仍然是占位
         self.assertEqual(message.message_str.count("[图片]"), 3)
 
-    def test_max_images_zero_disables_downloads_and_index(self) -> None:
+    def test_max_images_zero_disables_downloads_but_keeps_text_index(self) -> None:
         client = FakeClient()
         message = self.build(
             forward_raw(body=record_xml(image_item(), count=1)),
@@ -479,7 +479,11 @@ class ForwardRecordImageDownloadTests(_Base):
         assert message is not None
         self.assertEqual(client.calls, [])
         self.assertFalse(any(isinstance(item, Image) for item in message.message))
-        self.assertFalse(self.index_file().exists())
+        # 不下载图片不等于不建索引：正文仍要能被引用回查。
+        payload = json.loads(self.index_file().read_text(encoding="utf-8"))
+        entry = payload["entries"]["2019"]
+        self.assertIn("群聊的聊天记录", entry["text"])
+        self.assertEqual(entry["images"], [])
 
     def test_download_images_off_skips_record_images(self) -> None:
         client = FakeClient()
@@ -493,7 +497,7 @@ class ForwardRecordImageDownloadTests(_Base):
         self.assertFalse(any(isinstance(item, Image) for item in message.message))
         self.assertIn("[图片]", message.message_str)
 
-    def test_text_only_record_unchanged(self) -> None:
+    def test_text_only_record_is_indexed_for_quote_lookup(self) -> None:
         client = FakeClient()
         message = self.build(
             forward_raw(
@@ -510,7 +514,10 @@ class ForwardRecordImageDownloadTests(_Base):
             message.message_str,
             "[聊天记录] 群聊的聊天记录\n- [甲 19:55] 你好\n- [乙 19:55] 没事",
         )
-        self.assertFalse(self.index_file().exists())
+        payload = json.loads(self.index_file().read_text(encoding="utf-8"))
+        entry = payload["entries"]["2019"]
+        self.assertIn("没事", entry["text"])
+        self.assertEqual(entry["images"], [])
 
 
 class ForwardImageIndexTests(unittest.TestCase):
@@ -793,7 +800,7 @@ class QuotedForwardImageTests(_Base):
 
 
 class ForwardIndexArchiveRootTests(unittest.TestCase):
-    """默认写入 message_archive forward_records，读取时回退旧目录。"""
+    """独立安装写适配器自己的目录；装了 message_archive 才写归档目录。"""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="golem-forward-archive-")
@@ -808,38 +815,71 @@ class ForwardIndexArchiveRootTests(unittest.TestCase):
         else:
             os.environ["ASTRBOT_ROOT"] = self.old_root
 
-    def test_default_service_writes_archive_and_reads_legacy_fallback(self) -> None:
+    def plugin_data(self) -> Path:
+        return self.base / "data" / "plugin_data"
+
+    def default_service(self) -> InboundMediaService:
+        return InboundMediaService(
+            FakeClient(),
+            adapter_id="test",
+            cache_max_bytes=1024 * 1024,
+            cache_ttl_s=3600,
+        )
+
+    def test_standalone_without_archive_writes_own_forward_records(self) -> None:
         from plugins.wechat_golem.golem_recall import (
             archive_forward_records_root,
             legacy_forward_records_root,
         )
 
-        archive_root = archive_forward_records_root()
-        assert archive_root is not None
-        self.assertEqual(
-            archive_root.resolve(),
-            (
-                self.base
-                / "data"
-                / "plugin_data"
-                / "message_archive"
-                / "forward_records"
-            ).resolve(),
-        )
+        self.assertIsNone(archive_forward_records_root())
         legacy_root = legacy_forward_records_root()
         assert legacy_root is not None
         self.assertEqual(
             legacy_root.resolve(),
-            (
-                self.base
-                / "data"
-                / "plugin_data"
-                / "wechat_golem"
-                / "forward_records"
-            ).resolve(),
+            (self.plugin_data() / "wechat_golem" / "forward_records").resolve(),
         )
 
-        # 旧目录里预先有一条数据；新服务默认读不到归档但能回退旧目录。
+        service = self.default_service()
+        self.assertEqual(
+            service.forward_index.root.resolve(),
+            legacy_root.resolve(),
+        )
+        self.assertEqual(service.forward_index.fallback_roots, [])
+        self.assertTrue(
+            service.forward_index.record(
+                SCOPE,
+                ["2019", "1019"],
+                text="独立安装写入",
+                images=[{"file_id": FILE_A, "key": KEY_A, "size": 10}],
+            )
+        )
+        legacy_file = legacy_root / f"{scope_dir_name(SCOPE)}.json"
+        self.assertTrue(legacy_file.is_file())
+        # 未安装归档插件时绝不能替它建出空的 plugin_data/message_archive/。
+        self.assertFalse((self.plugin_data() / "message_archive").exists())
+        hit = service.forward_index.lookup(["2019"], SCOPE)
+        assert hit is not None
+        self.assertEqual(hit.text, "独立安装写入")
+
+    def test_archive_present_writes_archive_and_reads_legacy_fallback(self) -> None:
+        from plugins.wechat_golem.golem_recall import (
+            archive_forward_records_root,
+            legacy_forward_records_root,
+        )
+
+        archive_plugin_data = self.plugin_data() / "message_archive"
+        archive_plugin_data.mkdir(parents=True)
+        archive_root = archive_forward_records_root()
+        assert archive_root is not None
+        self.assertEqual(
+            archive_root.resolve(),
+            (archive_plugin_data / "forward_records").resolve(),
+        )
+        legacy_root = legacy_forward_records_root()
+        assert legacy_root is not None
+
+        # 旧目录里预先有一条数据；默认服务能回退读到旧目录。
         legacy_root.mkdir(parents=True, exist_ok=True)
         legacy_index = ForwardImageIndex(legacy_root)
         self.assertTrue(
@@ -851,14 +891,10 @@ class ForwardIndexArchiveRootTests(unittest.TestCase):
             )
         )
 
-        service = InboundMediaService(
-            FakeClient(),
-            adapter_id="test",
-            root=self.base / "data" / "plugin_data" / "wechat_golem" / "inbound",
-            cache_max_bytes=1024 * 1024,
-            cache_ttl_s=3600,
+        service = self.default_service()
+        self.assertEqual(
+            service.forward_index.root.resolve(), archive_root.resolve()
         )
-        self.assertEqual(service.forward_index.root.resolve(), archive_root.resolve())
         self.assertEqual(
             [item.resolve() for item in service.forward_index.fallback_roots],
             [legacy_root.resolve()],
@@ -885,6 +921,8 @@ class ForwardIndexArchiveRootTests(unittest.TestCase):
     def test_archive_config_data_dir_override_is_followed(self) -> None:
         from plugins.wechat_golem.golem_recall import archive_forward_records_root
 
+        archive_plugin_data = self.plugin_data() / "message_archive"
+        archive_plugin_data.mkdir(parents=True)
         config_dir = self.base / "data" / "config"
         config_dir.mkdir(parents=True)
         (config_dir / "message_archive_config.json").write_text(
@@ -895,36 +933,76 @@ class ForwardIndexArchiveRootTests(unittest.TestCase):
         assert root is not None
         self.assertEqual(
             root.resolve(),
+            (archive_plugin_data / "store" / "forward_records").resolve(),
+        )
+
+    def test_archive_absolute_data_dir_existing_counts_as_installed(self) -> None:
+        from plugins.wechat_golem.golem_recall import archive_forward_records_root
+
+        external = self.base / "external_archive"
+        external.mkdir(parents=True)
+        config_dir = self.base / "data" / "config"
+        config_dir.mkdir(parents=True)
+        (config_dir / "message_archive_config.json").write_text(
+            json.dumps({"data_dir": str(external)}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        root = archive_forward_records_root()
+        assert root is not None
+        self.assertEqual(
+            root.resolve(),
+            (external / "forward_records").resolve(),
+        )
+
+    def test_config_without_installed_plugin_stays_standalone(self) -> None:
+        from plugins.wechat_golem.golem_recall import archive_forward_records_root
+
+        config_dir = self.base / "data" / "config"
+        config_dir.mkdir(parents=True)
+        (config_dir / "message_archive_config.json").write_text(
+            json.dumps({"data_dir": "store"}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        self.assertIsNone(archive_forward_records_root())
+        service = self.default_service()
+        self.assertEqual(
+            service.forward_index.root.resolve(),
             (
-                self.base
-                / "data"
-                / "plugin_data"
-                / "message_archive"
-                / "store"
-                / "forward_records"
+                self.plugin_data() / "wechat_golem" / "forward_records"
             ).resolve(),
         )
 
-    def test_index_lookup_falls_back_to_fallback_root(self) -> None:
-        primary = self.base / "primary"
-        legacy = self.base / "legacy"
-        legacy.mkdir(parents=True)
-        legacy_index = ForwardImageIndex(legacy)
-        self.assertTrue(
-            legacy_index.record(
-                SCOPE,
-                ["legacy-2"],
-                text="旧目录命中",
-                images=[{"file_id": FILE_A, "key": KEY_A, "size": 10}],
+    def test_archive_write_failure_falls_back_to_legacy_without_temp_left(self) -> None:
+        archive_plugin_data = self.plugin_data() / "message_archive"
+        archive_plugin_data.mkdir(parents=True)
+        service = self.default_service()
+        archive_root = service.forward_index.root
+        legacy_root = service.forward_index.fallback_roots[0]
+        real_replace = os.replace
+
+        def flaky_replace(src, dst):
+            if Path(dst).resolve().is_relative_to(archive_root.resolve()):
+                raise OSError("archive dir is read-only")
+            return real_replace(src, dst)
+
+        with unittest.mock.patch(
+            "plugins.wechat_golem.golem_forward_images.os.replace",
+            side_effect=flaky_replace,
+        ):
+            self.assertTrue(
+                service.forward_index.record(
+                    SCOPE,
+                    ["2019"],
+                    text="回退写入",
+                    images=[{"file_id": FILE_A, "key": KEY_A, "size": 10}],
+                )
             )
+        self.assertTrue(
+            (legacy_root / f"{scope_dir_name(SCOPE)}.json").is_file()
         )
-        index = ForwardImageIndex(primary, fallback_roots=[legacy])
-        hit = index.lookup(["legacy-2"], SCOPE)
-        assert hit is not None
-        self.assertEqual(hit.text, "旧目录命中")
-        # fallback 只读：record 仍写主目录。
-        index.record(SCOPE, ["new-1"], text="新目录", images=[])
-        self.assertTrue((primary / f"{scope_dir_name(SCOPE)}.json").is_file())
+        archived_file = archive_root / f"{scope_dir_name(SCOPE)}.json"
+        self.assertFalse(archived_file.exists())
+        self.assertFalse(list(archive_root.glob("*.tmp")))
 
 
 class ForwardImageConfigTests(unittest.TestCase):
