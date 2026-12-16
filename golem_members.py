@@ -4,14 +4,21 @@
 补充 AstrBot 需要的群资料：
 
 * ``member_table(room)``：``username -> 显示名``，供入站解析非 wxid 发送人。
+* ``contact_for(room)``：兼容旧的 ``contact/detail`` 查询，返回群名和成员表。
 * ``group_profile(room)``：群名、成员数、公告和成员表，供 ``get_group`` 使用。
+* ``cached_profile(room)`` / ``needs_refresh(room)``：同步读取缓存、判断是否
+  需要在后台刷新，供入站路径在不阻塞消息投递的前提下预热群资料。
 
 数据来源（都是只读接口）：
 
 * ``POST /api/contact/detail``：群名 + 成员列表（最可靠的群名来源；
   ``/api/chatroom/name/{chatroom}`` 只有 PUT，没有查询群名的 GET）。
-* ``GET /api/chatroom/members/{chatroom}``：成员数与更完整的成员资料。
+* ``GET /api/chatroom/members/{chatroom}``：成员数与更完整的成员资料，含
+  ``display_name``（群名片）和 ``nickname``（原始微信昵称）。
 * ``GET /api/chatroom/info/{chatroom}``：群公告等扩展信息。
+
+成员目录同时保留 ``display_name`` 与 ``nickname``：群聊显示名优先取群名片，
+没有群名片时才退回昵称。``contact/detail`` 的成员表只有昵称，不能当成群名片。
 
 缓存策略与旧实现保持一致：成功缓存 600 秒，失败（或成员表为空）只缓存
 60 秒后重试。查询失败只是“没有名字”，绝不抛出异常影响消息投递。
@@ -64,6 +71,30 @@ def _int_or_none(value: Any) -> int | None:
 
 
 @dataclass(frozen=True)
+class GolemMember:
+    """成员目录里的一条成员资料。
+
+    ``display_name`` 是群名片（未设置时为空），``nickname`` 是原始微信昵称。
+    两者必须分开保留：入站发送者名字只优先用 ``display_name``，没有群名片时
+    回退事件里原有的名字；@ 解析则允许群名片或昵称精确匹配。
+    """
+
+    username: str
+    nickname: str = ""
+    display_name: str = ""
+
+    @property
+    def preferred_name(self) -> str:
+        """微信群里实际显示的名字：有群名片用群名片，否则用昵称。"""
+        return self.display_name or self.nickname or self.username
+
+    @property
+    def mention_name(self) -> str:
+        """可以在 @ 标记里使用的名字；没有可用显示名时为空。"""
+        return self.display_name or self.nickname
+
+
+@dataclass(frozen=True)
 class GolemGroupProfile:
     """一个群的资料快照；查不到的字段保持默认空值。"""
 
@@ -72,28 +103,51 @@ class GolemGroupProfile:
     member_count: int | None = None
     announcement: str = ""
     members: dict[str, str] = field(default_factory=dict)
-    """成员 ``username -> 显示名``。"""
+    """成员 ``username -> 显示名``（群名片或昵称）。"""
+    member_details: dict[str, GolemMember] = field(default_factory=dict)
+    """成员 ``username -> GolemMember``，保留群名片与昵称的区别。"""
 
     @property
     def has_members(self) -> bool:
-        return bool(self.members)
+        return bool(self.members or self.member_details)
 
     def as_contact(self) -> tuple[str, dict[str, str]]:
         """兼容旧 ``_contact_for`` 的返回形状。"""
         return self.name, dict(self.members)
 
+    def display_name_for(self, username: str) -> str:
+        """成员的群名片；没有设置群名片或成员不在目录里时返回空串。"""
+        member = self.member_details.get(str(username or "").strip())
+        return member.display_name if member is not None else ""
+
+    def mention_catalog(self) -> dict[str, GolemMember]:
+        """@ 解析/提示词使用的成员目录。
+
+        旧资料/测试桩只有 ``members`` 时，用显示名合成一份目录，方便 @ 按
+        显示名匹配；真正的发送者群名片提升只读取 ``member_details``。
+        """
+        if self.member_details:
+            return dict(self.member_details)
+        return {
+            username: GolemMember(username=username, nickname=name)
+            for username, name in self.members.items()
+            if username
+        }
+
 
 EMPTY_PROFILE = GolemGroupProfile(room_id="")
 
 
-def parse_member_list(data: Any) -> tuple[int | None, dict[str, str]]:
-    """解析 ``GET /api/chatroom/members/{chatroom}`` 的 data。
+def _parse_entries(
+    data: Any,
+) -> tuple[int | None, list[tuple[str, str, str]]]:
+    """解析成员列表，返回 (数量, [(username, nickname, display_name)])。
 
     新接口是 ``data.result.{count,list}``，老接口是
     ``data.{member_count,member_list}``，两种都接受。
     """
     if not isinstance(data, Mapping):
-        return None, {}
+        return None, []
 
     count = _int_or_none(data.get("member_count"))
     entries: Any = data.get("member_list")
@@ -103,7 +157,7 @@ def parse_member_list(data: Any) -> tuple[int | None, dict[str, str]]:
             count = _int_or_none(result.get("count"))
         entries = result.get("list")
 
-    members: dict[str, str] = {}
+    parsed: list[tuple[str, str, str]] = []
     if isinstance(entries, list):
         for entry in entries:
             if not isinstance(entry, Mapping):
@@ -111,11 +165,36 @@ def parse_member_list(data: Any) -> tuple[int | None, dict[str, str]]:
             username = _text(entry.get("username"))
             if not username:
                 continue
-            members[username] = (
-                _text(entry.get("display_name"))
-                or _text(entry.get("nickname"))
-                or username
-            )
+            nickname = _text(entry.get("nickname"))
+            display_name = _text(entry.get("display_name"))
+            parsed.append((username, nickname, display_name))
+    return count, parsed
+
+
+def parse_member_catalog(
+    data: Any,
+) -> tuple[int | None, dict[str, GolemMember]]:
+    """解析成员接口，返回保留群名片/昵称区别的成员目录。"""
+    count, entries = _parse_entries(data)
+    members: dict[str, GolemMember] = {}
+    for username, nickname, display_name in entries:
+        members[username] = GolemMember(
+            username=username,
+            nickname=nickname,
+            display_name=display_name,
+        )
+    return count, members
+
+
+def parse_member_list(data: Any) -> tuple[int | None, dict[str, str]]:
+    """解析成员接口，返回兼容旧行为的 ``username -> 显示名``。
+
+    显示名优先群名片，其次昵称，最后回退 username。
+    """
+    count, entries = _parse_entries(data)
+    members: dict[str, str] = {}
+    for username, nickname, display_name in entries:
+        members[username] = display_name or nickname or username
     return count, members
 
 
@@ -126,6 +205,13 @@ def parse_group_info(data: Any) -> tuple[str, int | None]:
     announcement = _text(data.get("announcement"))
     status = _int_or_none(data.get("status"))
     return announcement, status
+
+
+def _catalog_to_name_map(members: Mapping[str, GolemMember]) -> dict[str, str]:
+    return {
+        username: member.preferred_name or username
+        for username, member in members.items()
+    }
 
 
 @dataclass
@@ -214,6 +300,32 @@ class GolemMemberDirectory:
             "failures": self.failures,
         }
 
+    # ----------------------------------------------------------- 同步读取缓存
+
+    def cached_profile(self, room_id: str) -> GolemGroupProfile:
+        """只读缓存（不发起网络请求、不计数）；没有新鲜缓存返回空资料。"""
+        resolved = (room_id or "").strip()
+        if not resolved:
+            return EMPTY_PROFILE
+        entry = self._fresh(resolved)
+        if entry is None:
+            return GolemGroupProfile(room_id=resolved)
+        return entry.profile
+
+    def needs_refresh(self, room_id: str) -> bool:
+        """当前群资料是否需要发起一次后台刷新。
+
+        * 没有缓存、或只有 ``contact_for`` 的旧缓存（未补齐群资料）→ 需要；
+        * 完整资料在 TTL 内、或刚失败处于退避期 → 不需要。
+        """
+        resolved = (room_id or "").strip()
+        if not resolved:
+            return False
+        entry = self._fresh(resolved)
+        if entry is None:
+            return True
+        return not (entry.complete or entry.backoff)
+
     # -------------------------------------------------------------- 远程查询
 
     async def _fetch_contact(self, room_id: str) -> tuple[str, dict[str, str]] | None:
@@ -258,7 +370,7 @@ class GolemMemberDirectory:
 
     async def _fetch_members(
         self, room_id: str
-    ) -> tuple[int | None, dict[str, str]] | None:
+    ) -> tuple[int | None, dict[str, GolemMember]] | None:
         if not room_id.endswith("@chatroom"):
             return None
         target = quote(room_id, safe="@._-~")
@@ -274,7 +386,7 @@ class GolemMemberDirectory:
                 exc,
             )
             return None
-        return parse_member_list(data)
+        return parse_member_catalog(data)
 
     async def _fetch_info(self, room_id: str) -> tuple[str, int | None] | None:
         if not room_id.endswith("@chatroom"):
@@ -299,7 +411,8 @@ class GolemMemberDirectory:
     async def contact_for(self, room_id: str) -> tuple[str, dict[str, str]]:
         """一次 contact/detail 取群名和成员表；失败返回空值。
 
-        这是入站管线的兼容入口，只做一次请求，保持旧实现的成本。
+        这是旧版入站管线的兼容入口，只做一次请求，保持旧实现的成本。
+        注意 contact/detail 的成员表没有群名片，群名片要走 ``group_profile``。
         """
         room_id = (room_id or "").strip()
         if not room_id:
@@ -333,7 +446,18 @@ class GolemMemberDirectory:
             ttl = self.ttl_s if members else self.failure_ttl_s
             self._store(
                 room_id,
-                GolemGroupProfile(room_id=room_id, name=name, members=members),
+                GolemGroupProfile(
+                    room_id=room_id,
+                    name=name,
+                    members=members,
+                    member_details={
+                        username: GolemMember(
+                            username=username,
+                            nickname="" if name_value == username else name_value,
+                        )
+                        for username, name_value in members.items()
+                    },
+                ),
                 ttl_s=ttl,
                 complete=False,
                 backoff=not members,
@@ -344,13 +468,6 @@ class GolemMemberDirectory:
         """``username -> 显示名``；拿不到就返回空表。"""
         _, members = await self.contact_for(room_id)
         return members
-
-    def cached_member_table(self, room_id: str) -> dict[str, str]:
-        """只读缓存里的成员表，不发起请求（供同步入口使用）。"""
-        entry = self._fresh((room_id or "").strip())
-        if entry is None:
-            return {}
-        return dict(entry.profile.members)
 
     @staticmethod
     def _with_fallback(
@@ -364,6 +481,7 @@ class GolemMemberDirectory:
             member_count=profile.member_count,
             announcement=profile.announcement,
             members=profile.members,
+            member_details=profile.member_details,
         )
 
     async def group_profile(
@@ -373,7 +491,7 @@ class GolemMemberDirectory:
         fallback_name: str = "",
         refresh: bool = False,
     ) -> GolemGroupProfile:
-        """群名 / 成员数 / 公告 / 成员表。查询失败时返回能拿到的部分。"""
+        """群名 / 成员数 / 公告 / 成员表（含群名片）。查询失败时返回能拿到的部分。"""
         room_id = (room_id or "").strip()
         if not room_id:
             return EMPTY_PROFILE
@@ -410,14 +528,32 @@ class GolemMemberDirectory:
 
             name = ""
             members: dict[str, str] = {}
+            member_details: dict[str, GolemMember] = {}
             if contacts is not None:
                 name, members = contacts
+                # contact/detail 只有昵称：先当昵称保存，不能当成群名片。
+                member_details = {
+                    username: GolemMember(
+                        username=username,
+                        nickname="" if display == username else display,
+                    )
+                    for username, display in members.items()
+                }
 
             member_count: int | None = None
             if members_data is not None:
-                member_count, remote_members = members_data
+                member_count, remote_details = members_data
                 # 成员接口的资料更完整，覆盖 contact/detail 里的同名项。
-                members.update(remote_members)
+                members.update(_catalog_to_name_map(remote_details))
+                for username, remote in remote_details.items():
+                    previous = member_details.get(username)
+                    member_details[username] = GolemMember(
+                        username=username,
+                        nickname=remote.nickname
+                        or (previous.nickname if previous else ""),
+                        display_name=remote.display_name
+                        or (previous.display_name if previous else ""),
+                    )
 
             announcement = ""
             if info is not None:
@@ -434,6 +570,7 @@ class GolemMemberDirectory:
                 member_count=member_count,
                 announcement=announcement,
                 members=dict(members),
+                member_details=dict(member_details),
             )
             # 任一可选接口失败、或成员表为空时，都用短 TTL 重试；
             # 避免把“暂时查不到”缓存 10 分钟。

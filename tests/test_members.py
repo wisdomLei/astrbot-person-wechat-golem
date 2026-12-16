@@ -11,15 +11,16 @@ from pathlib import Path
 
 os.environ.setdefault("ASTRBOT_ROOT", tempfile.mkdtemp(prefix="astrbot-golem-test-"))
 
-PLUGIN_ROOT = Path(__file__).resolve().parents[1]
-REPO_ROOT = PLUGIN_ROOT.parents[1]
-for path in (str(PLUGIN_ROOT), str(REPO_ROOT)):
-    if path not in sys.path:
-        sys.path.insert(0, path)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _bootstrap import PLUGIN_ROOT, ensure_plugin_importable  # noqa: E402
+
+ensure_plugin_importable()
 
 from plugins.wechat_golem.golem_members import (  # noqa: E402
+    GolemMember,
     GolemMemberDirectory,
     parse_group_info,
+    parse_member_catalog,
     parse_member_list,
 )
 
@@ -325,6 +326,95 @@ class ParsingTests(unittest.TestCase):
     def test_parse_member_list_ignores_bad_input(self) -> None:
         self.assertEqual(parse_member_list(None), (None, {}))
         self.assertEqual(parse_member_list({"result": {"list": [1, None]}}), (None, {}))
+
+    def test_parse_member_catalog_keeps_display_name_and_nickname_apart(self) -> None:
+        count, catalog = parse_member_catalog(
+            {
+                "result": {
+                    "count": 4,
+                    "list": [
+                        {
+                            "username": "wxid_a",
+                            "display_name": "甲名片",
+                            "nickname": "甲昵称",
+                        },
+                        {"username": "wxid_b", "nickname": "乙昵称"},
+                        {"username": "wxid_c"},
+                        {
+                            "username": "wxid_a",
+                            "display_name": "甲名片重复",
+                            "nickname": "甲昵称",
+                        },
+                    ],
+                }
+            }
+        )
+        self.assertEqual(count, 4)
+        self.assertEqual(
+            catalog["wxid_a"],
+            GolemMember(
+                username="wxid_a",
+                nickname="甲昵称",
+                display_name="甲名片重复",
+            ),
+        )
+        self.assertEqual(catalog["wxid_b"].display_name, "")
+        self.assertEqual(catalog["wxid_b"].nickname, "乙昵称")
+        self.assertEqual(catalog["wxid_c"].preferred_name, "wxid_c")
+        self.assertEqual(catalog["wxid_c"].mention_name, "")
+
+    def test_group_profile_keeps_member_details(self) -> None:
+        clock = FakeClock()
+        client = FakeClient(contacts=CONTACT_OK, members=MEMBERS_OK, info=INFO_OK)
+        directory = make_directory(client, clock)
+
+        profile = asyncio.run(directory.group_profile(ROOM))
+
+        self.assertEqual(
+            profile.member_details["wxid_a"],
+            GolemMember(
+                username="wxid_a",
+                nickname="甲",
+                display_name="阿甲（群名片）",
+            ),
+        )
+        # 只有昵称的成员：display_name 保持为空，不能把昵称当群名片。
+        self.assertEqual(profile.member_details["wxid_b"].display_name, "")
+        self.assertEqual(profile.member_details["wxid_b"].nickname, "乙")
+        self.assertEqual(profile.display_name_for("wxid_a"), "阿甲（群名片）")
+        self.assertEqual(profile.display_name_for("wxid_b"), "")
+        self.assertEqual(profile.display_name_for("missing"), "")
+        # contact/detail 里的旧成员仍保留昵称。
+        self.assertEqual(profile.member_details["zhangsan"].nickname, "张三")
+        self.assertEqual(profile.member_details["zhangsan"].display_name, "")
+
+    def test_cached_profile_and_needs_refresh_follow_cache_ttl(self) -> None:
+        clock = FakeClock()
+        client = FakeClient(contacts=CONTACT_OK, members=MEMBERS_OK, info=INFO_OK)
+        directory = make_directory(client, clock)
+
+        self.assertTrue(directory.needs_refresh(ROOM))
+        self.assertEqual(directory.cached_profile(ROOM).members, {})
+
+        profile = asyncio.run(directory.group_profile(ROOM))
+        self.assertFalse(directory.needs_refresh(ROOM))
+        self.assertEqual(directory.cached_profile(ROOM), profile)
+
+        clock.now += 601
+        self.assertTrue(directory.needs_refresh(ROOM))
+        self.assertEqual(directory.cached_profile(ROOM).members, {})
+
+    def test_contact_for_cache_still_needs_full_profile_refresh(self) -> None:
+        clock = FakeClock()
+        client = FakeClient(contacts=CONTACT_OK)
+        directory = make_directory(client, clock)
+
+        asyncio.run(directory.contact_for(ROOM))
+        cached = directory.cached_profile(ROOM)
+        self.assertEqual(cached.members["wxid_a"], "阿甲")
+        # contact/detail 没有群名片，而且不是完整资料，应触发群资料刷新。
+        self.assertEqual(cached.member_details["wxid_a"].display_name, "")
+        self.assertTrue(directory.needs_refresh(ROOM))
 
     def test_parse_group_info_unwraps_announcement(self) -> None:
         self.assertEqual(parse_group_info(INFO_OK), ("群公告正文", 1))

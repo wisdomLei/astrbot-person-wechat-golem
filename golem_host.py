@@ -20,7 +20,6 @@ from astrbot.api.message_components import Poke
 from astrbot.api.platform import AstrBotMessage, Group, MessageMember, MessageType
 
 from .golem_client import DEFAULT_BASE_URL
-from .golem_mapper import member_name
 
 # ---------------------------------------------------------------- 撤回事件
 
@@ -33,65 +32,6 @@ _REVOKE_REPLACE = re.compile(
     r"<replacemsg>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</replacemsg>",
     re.IGNORECASE | re.DOTALL,
 )
-_REVOKE_PREFIX_MAX = 128
-"""群正文里发送者前缀的最大长度（与 golem_mapper 保持一致）。"""
-
-
-def _revoke_operator_prefix(content: str) -> str:
-    """取群撤回正文 ``<发送者>:\\n<sysmsg...`` 里的发送者。
-
-    群消息的正文固定是 ``发送者:\\n正文``；撤回通知的正文则是
-    ``发送者:\\n<sysmsg type="revokemsg">``。只接受冒号后紧跟换行（真实
-    换行或字面量 ``\\n``）再接 ``<sysmsg`` 的形状，避免把普通正文里的
-    ``注意: 你好`` 误当成操作人。
-    """
-    text = content.lstrip()
-    colon = text.find(":")
-    if colon <= 0 or colon > _REVOKE_PREFIX_MAX:
-        return ""
-    candidate = text[:colon].strip()
-    if not candidate:
-        return ""
-    rest = text[colon + 1 :]
-    if rest.startswith("\\n"):
-        rest = rest[2:]
-    elif rest.startswith("\r\n"):
-        rest = rest[2:]
-    elif rest[:1] in ("\n", "\r"):
-        rest = rest[1:]
-    else:
-        return ""
-    if not rest.lstrip().lower().startswith("<sysmsg"):
-        return ""
-    return candidate
-
-
-def _resolve_revoke_operator(
-    candidate: str,
-    members: Mapping[str, Any] | None,
-) -> tuple[str, str]:
-    """把正文前缀解析成 ``(operator_id, operator_name)``。
-
-    与 :mod:`golem_mapper` 的群成员解析保持一致：前缀命中成员表的
-    ``username`` 时直接当身份；前缀是成员显示名（中文昵称/群名片）时反查
-    出 username；wxid 前缀不需要成员表。都没命中就保留原文并记 debug，
-    绝不抛异常。
-    """
-    info = members.get(candidate) if members else None
-    if info is not None:
-        return candidate, member_name(info) or candidate
-    if candidate.lower().startswith("wxid_"):
-        return candidate, ""
-    if members:
-        for username, value in members.items():
-            name = member_name(value)
-            if name and name == candidate:
-                return username, candidate
-    logger.debug(
-        "wechat_golem: recall operator prefix %r not in member table; keeping as-is",
-        candidate,
-    )
-    return candidate, candidate
 
 
 def _string(value: Any) -> str:
@@ -160,18 +100,11 @@ class GolemRevokeNotice:
         return bool(self.room_id)
 
 
-def parse_revoke_notice(
-    raw: Mapping[str, Any],
-    *,
-    members: Mapping[str, Any] | None = None,
-) -> GolemRevokeNotice | None:
+def parse_revoke_notice(raw: Mapping[str, Any]) -> GolemRevokeNotice | None:
     """识别 ``type=10002`` 的撤回通知；不是就返回 None。
 
     Core 不会发单独的 ``sync::recall`` 事件，撤回通知混在
     ``sync::new_message`` 里，正文是 ``<sysmsg type="revokemsg">``。
-
-    ``members`` 是 ``username -> 显示名`` 的群成员表，用于把群正文前缀
-    里的别名解析成成员身份；私聊撤回不需要它。
     """
     if not isinstance(raw, Mapping):
         return None
@@ -212,16 +145,6 @@ def parse_revoke_notice(
     if not room_name and room_id and receiver_id == room_id:
         room_name = receiver_name
 
-    # 群消息的 sender 是房间号；真正的操作人只在正文前缀里：
-    #   wxid_xxx:\n<sysmsg type="revokemsg">...
-    # 私聊撤回没有前缀，保持原有行为（sender 就是对方 wxid）。
-    if room_id:
-        operator = _revoke_operator_prefix(content)
-        if operator:
-            sender_id, sender_name = _resolve_revoke_operator(operator, members)
-        elif sender_name == room_id:
-            sender_name = ""
-
     timestamp = 0
     raw_time = raw.get("create_time")
     if raw_time is not None:
@@ -254,12 +177,60 @@ def parse_revoke_notice(
     )
 
 
+def recall_session(
+    notice: GolemRevokeNotice,
+    *,
+    account_id: str = "",
+    self_id: str = "",
+) -> tuple[MessageType, str]:
+    """撤回通知对应的消息类型与会话 ID。
+
+    ``account_id`` 是登录的微信 wxid（用于识别“自己撤回”）；没给时退回
+    ``self_id``，与历史行为一致。``build_recall_message`` 与
+    ``unified_msg_origin_for_recall`` 共用这份判断，避免 scope 和事件会话
+    各算一套。
+    """
+    if notice.is_group:
+        return MessageType.GROUP_MESSAGE, notice.room_id
+    account = account_id or self_id
+    if notice.sender_id and account and notice.sender_id == account:
+        # 自己撤回：会话是接收者，不是发送者。
+        return MessageType.FRIEND_MESSAGE, notice.receiver_id or notice.sender_id
+    return MessageType.FRIEND_MESSAGE, notice.sender_id or notice.receiver_id
+
+
+def unified_msg_origin_for_recall(
+    notice: GolemRevokeNotice,
+    *,
+    platform_id: str,
+    account_id: str = "",
+    self_id: str = "",
+) -> str:
+    """撤回目标消息所在的 ``unified_msg_origin``。
+
+    格式与 AstrBot ``MessageSession`` 一致：
+    ``platform_id:message_type:session_id``，用于定位 message_archive 归档
+    （及旧 memory_person 副本）的 ``<hex(scope)>`` 目录。算不出会话时返回空串。
+    """
+    if notice is None or not platform_id:
+        return ""
+    message_type, session_id = recall_session(
+        notice,
+        account_id=account_id,
+        self_id=self_id,
+    )
+    if not session_id:
+        return ""
+    return f"{platform_id}:{message_type.value}:{session_id}"
+
+
 def build_recall_message(
     notice: GolemRevokeNotice,
     *,
     self_id: str,
     account_id: str = "",
     group_name: str | None = None,
+    origin: Mapping[str, Any] | None = None,
 ) -> AstrBotMessage | None:
     """把撤回通知转成 AstrBot 能表达的事件。
 
@@ -270,11 +241,13 @@ def build_recall_message(
     惯例：消息链为空（不触发 LLM 回复），会话类型/会话 ID 保持正确，详细
     信息放在 ``raw_message["golem_event"]``，插件可通过
     ``GolemMessageEvent.get_recall_notice()`` 读取。
+
+    ``origin`` 是 ``golem_recall.lookup_recalled_message`` 的返回值；命中时
+    把原消息正文、作者、类型、时间附在 ``golem_event`` 的 ``recalled_*``
+    字段上。未命中时这些字段为空，``recalled_source`` 为 ``miss``。
     """
     if notice is None:
         return None
-
-    account = account_id or self_id
 
     abm = AstrBotMessage()
     abm.self_id = self_id
@@ -282,20 +255,17 @@ def build_recall_message(
     abm.message = []
     abm.timestamp = notice.timestamp or int(time.time())
 
+    abm.type, abm.session_id = recall_session(
+        notice,
+        account_id=account_id,
+        self_id=self_id,
+    )
     if notice.is_group:
-        abm.type = MessageType.GROUP_MESSAGE
         abm.group = Group(
             group_id=notice.room_id,
             group_name=notice.room_name or group_name or None,
         )
-        abm.session_id = notice.room_id
     else:
-        abm.type = MessageType.FRIEND_MESSAGE
-        if notice.sender_id and account and notice.sender_id == account:
-            # 自己撤回：会话是接收者，不是发送者。
-            abm.session_id = notice.receiver_id or notice.sender_id
-        else:
-            abm.session_id = notice.sender_id or notice.receiver_id
         abm.group = None
 
     if not abm.session_id:
@@ -306,6 +276,21 @@ def build_recall_message(
         user_id=notice.sender_id or abm.session_id,
         nickname=notice.sender_name or None,
     )
+
+    recalled = {
+        "recalled_text": "",
+        "recalled_sender_id": "",
+        "recalled_sender_name": "",
+        "recalled_message_type": "",
+        "recalled_at": "",
+        "recalled_source": "miss",
+    }
+    if origin is not None:
+        for key in recalled:
+            recalled[key] = _string(origin.get(key))
+        recalled["recalled_source"] = (
+            _string(origin.get("recalled_source")) or "message_archive"
+        )
 
     raw = dict(notice.raw)
     raw["golem_event"] = {
@@ -319,6 +304,7 @@ def build_recall_message(
         "author_name": "" if notice.member_revoke else notice.sender_name,
         "room_id": notice.room_id,
         "member_revoke": notice.member_revoke,
+        **recalled,
     }
     abm.raw_message = raw
     return abm
@@ -473,6 +459,9 @@ class GolemHostConfig:
     download_voice: bool = True
     download_video: bool = True
     download_files: bool = True
+    forward_record_render: bool = True
+    forward_record_max_items: int = 50
+    forward_record_max_images: int = 6
 
 
 def resolve_host_config(config: Mapping[str, Any] | None) -> GolemHostConfig:
@@ -499,4 +488,11 @@ def resolve_host_config(config: Mapping[str, Any] | None) -> GolemHostConfig:
         download_voice=_as_bool(config.get("download_voice"), True),
         download_video=_as_bool(config.get("download_video"), True),
         download_files=_as_bool(config.get("download_files"), True),
+        forward_record_render=_as_bool(config.get("forward_record_render"), True),
+        forward_record_max_items=_as_int(
+            config.get("forward_record_max_items"), 50, minimum=1
+        ),
+        forward_record_max_images=_as_int(
+            config.get("forward_record_max_images"), 6, minimum=0
+        ),
     )

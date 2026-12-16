@@ -264,6 +264,137 @@ class GroupTextTests(unittest.TestCase):
         )
 
 
+class GroupSenderDisplayNameTests(unittest.TestCase):
+    def _raw(
+        self,
+        *,
+        sender: str = "wxid_a",
+        receiver: str = "123@chatroom",
+        room_id: str = "123@chatroom",
+        sender_name: str = "",
+        content: str = "你好",
+    ) -> dict:
+        raw: dict = {
+            "id": 101,
+            "new_id": 102,
+            "content": {"value": content},
+            "sender": {"value": sender},
+            "receiver": {"value": receiver},
+            "room_id": room_id,
+            "type": 1,
+        }
+        if sender_name:
+            raw["sender_name"] = {"value": sender_name}
+        return raw
+
+    def test_group_sender_name_prefers_display_name(self) -> None:
+        inbound = parse_inbound(
+            self._raw(sender_name="原始昵称"),
+            member_catalog={
+                "wxid_a": {
+                    "username": "wxid_a",
+                    "nickname": "原始昵称",
+                    "display_name": "群名片甲",
+                }
+            },
+        )
+        assert inbound is not None
+        self.assertEqual(inbound.sender_id, "wxid_a")
+        self.assertEqual(inbound.sender_name, "群名片甲")
+        message = build_astrbot_message(inbound, self_id="astrbot")
+        assert message is not None
+        self.assertEqual(message.sender.nickname, "群名片甲")
+
+    def test_group_sender_name_falls_back_to_raw_when_no_display_name(self) -> None:
+        inbound = parse_inbound(
+            self._raw(sender_name="原始昵称"),
+            member_catalog={
+                "wxid_a": {
+                    "username": "wxid_a",
+                    "nickname": "成员表昵称",
+                    "display_name": "",
+                }
+            },
+        )
+        assert inbound is not None
+        # 只有昵称时保留 Core 原来的 sender_name，不被成员表昵称覆盖。
+        self.assertEqual(inbound.sender_name, "原始昵称")
+
+    def test_group_sender_name_uses_catalog_nickname_when_raw_missing(self) -> None:
+        inbound = parse_inbound(
+            self._raw(),
+            member_catalog={
+                "wxid_a": {"username": "wxid_a", "nickname": "成员表昵称"}
+            },
+        )
+        assert inbound is not None
+        self.assertEqual(inbound.sender_name, "成员表昵称")
+
+    def test_group_sender_name_falls_back_when_catalog_empty(self) -> None:
+        for catalog in (None, {}):
+            inbound = parse_inbound(
+                self._raw(sender_name="原始昵称"),
+                member_catalog=catalog,
+            )
+            assert inbound is not None
+            self.assertEqual(inbound.sender_name, "原始昵称")
+
+    def test_group_sender_name_from_wxid_prefix_uses_catalog_display_name(self) -> None:
+        inbound = parse_inbound(
+            self._raw(
+                sender="123@chatroom",
+                receiver="wxid_bot",
+                sender_name="原始昵称",
+                content="wxid_a:\n群消息",
+            ),
+            member_catalog={
+                "wxid_a": {
+                    "username": "wxid_a",
+                    "nickname": "原始昵称",
+                    "display_name": "群名片甲",
+                }
+            },
+        )
+        assert inbound is not None
+        self.assertEqual(inbound.sender_id, "wxid_a")
+        self.assertEqual(inbound.sender_name, "群名片甲")
+        self.assertEqual(inbound.content, "群消息")
+
+    def test_duplicate_display_names_still_resolve_by_sender_id(self) -> None:
+        catalog = {
+            "wxid_a": {"display_name": "同名", "nickname": "甲"},
+            "wxid_b": {"display_name": "同名", "nickname": "乙"},
+        }
+        first = parse_inbound(
+            self._raw(sender="wxid_a", sender_name="甲"),
+            member_catalog=catalog,
+        )
+        second = parse_inbound(
+            self._raw(sender="wxid_b", sender_name="乙"),
+            member_catalog=catalog,
+        )
+        assert first is not None and second is not None
+        self.assertEqual(first.sender_name, "同名")
+        self.assertEqual(second.sender_name, "同名")
+
+    def test_private_sender_name_is_not_affected_by_catalog(self) -> None:
+        inbound = parse_inbound(
+            self._raw(
+                sender="wxid_a",
+                receiver="wxid_bot",
+                sender_name="原始昵称",
+                content="你好",
+            )
+            | {"room_id": ""},
+            member_catalog={
+                "wxid_a": {"display_name": "群名片甲", "nickname": "原始昵称"}
+            },
+        )
+        assert inbound is not None
+        self.assertFalse(inbound.is_group)
+        self.assertEqual(inbound.sender_name, "原始昵称")
+
+
 class EdgeCaseTests(unittest.TestCase):
     def test_empty_message_is_dropped(self) -> None:
         inbound = parse_inbound(load_fixture("empty_text.json"))

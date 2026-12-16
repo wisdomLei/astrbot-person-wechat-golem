@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""扫描仓库文本，拦截真实标识进入发布仓库。
+"""扫描仓库文本，拦截真实标识进入发布内容。
 
 检查三类东西：
 1. wxid 账号 id（形如 `wxid_` 加一长串随机字符）——只允许 allowlist 里登记的占位符。
 2. 群聊 id（形如「纯数字 + @chatroom」）——只允许 allowlist 里登记的占位符。
-3. `C:\\Users\\<名字>` —— 本机用户目录路径，一律不允许。
+3. `C:\\Users\\<名字>` —— 本机用户目录路径，一律不允许（含源码里转义的双反斜杠写法）。
+
+扫描范围是整个仓库，但排除上游 `AstrBot/` 与 `.venv/`：那是独立 checkout，
+不归本仓库维护。
 
 用法：
-    python tools/check_no_leaks.py            # 扫描工作区里已跟踪的文件
+    python tools/check_no_leaks.py            # 扫描仓库里已跟踪的文件
     python tools/check_no_leaks.py --staged   # 只扫描暂存区内容（pre-commit 用）
     python tools/check_no_leaks.py --all      # 工作区 + 暂存区都扫
 """
@@ -21,14 +24,18 @@ import subprocess
 import sys
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-ALLOWLIST_FILE = REPO_ROOT / "tests" / "leak_allowlist.txt"
+SCRIPT_ROOT = Path(__file__).resolve().parents[1]
+ALLOWLIST_FILE = SCRIPT_ROOT / "tests" / "leak_allowlist.txt"
+
+# 上游代码与虚拟环境不参与扫描。
+EXCLUDED_PREFIXES = ("AstrBot/", ".venv/", ".git/")
 
 PATTERNS = [
     # 前面紧跟字母数字下划线的是测试函数名（test_non_wxid_prefix_...），不算 id
     (re.compile(r"(?<![0-9A-Za-z_])wxid_[0-9A-Za-z_]+"), "wxid"),
     (re.compile(r"(?<![0-9])\d{6,}@chatroom"), "chatroom"),
-    (re.compile(r"[A-Za-z]:[\\/]Users[\\/][0-9A-Za-z._-]+"), "user-path"),
+    # [\\/]+ 同时覆盖普通路径和源码里写成 \\ 的转义路径
+    (re.compile(r"[A-Za-z]:[\\/]+Users[\\/]+[0-9A-Za-z._-]+"), "user-path"),
 ]
 
 BINARY_SUFFIXES = {
@@ -54,28 +61,56 @@ def _is_text(suffix: str) -> bool:
     return suffix.lower() not in BINARY_SUFFIXES
 
 
+def _git(*args: str, cwd: Path) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True)
+
+
+def repo_root() -> Path | None:
+    proc = _git("rev-parse", "--show-toplevel", cwd=SCRIPT_ROOT)
+    if proc.returncode != 0:
+        return None
+    return Path(proc.stdout.decode("utf-8", "replace").strip())
+
+
+ROOT = repo_root()
+
+
+def _is_excluded(path: str) -> bool:
+    return any(path == prefix[:-1] or path.startswith(prefix) for prefix in EXCLUDED_PREFIXES)
+
+
+def _is_scannable(path: str) -> bool:
+    return (
+        not _is_excluded(path)
+        and "__pycache__/" not in path
+        and "/__pycache__/" not in path
+        and _is_text(os.path.splitext(path)[1])
+    )
+
+
 def tracked_files() -> list[str]:
-    out = subprocess.run(
-        ["git", "ls-files", "-z"],
-        cwd=REPO_ROOT,
-        check=True,
-        capture_output=True,
-    ).stdout
-    return [p for p in out.decode("utf-8", "replace").split("\0") if p]
+    if ROOT is None:
+        # 脱离 git 单独拷出去时，退化成扫脚本根目录下所有文件。
+        return sorted(
+            str(p.relative_to(SCRIPT_ROOT)).replace(os.sep, "/")
+            for p in SCRIPT_ROOT.rglob("*")
+            if p.is_file() and _is_scannable(str(p.relative_to(SCRIPT_ROOT)).replace(os.sep, "/"))
+        )
+    out = _git("ls-files", "-z", cwd=ROOT).stdout
+    return [p for p in out.decode("utf-8", "replace").split("\0") if p and _is_scannable(p)]
 
 
 def staged_files() -> list[str]:
-    out = subprocess.run(
-        ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"],
-        cwd=REPO_ROOT,
-        check=True,
-        capture_output=True,
+    if ROOT is None:
+        return []
+    out = _git(
+        "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z", cwd=ROOT
     ).stdout
-    return [p for p in out.decode("utf-8", "replace").split("\0") if p]
+    return [p for p in out.decode("utf-8", "replace").split("\0") if p and _is_scannable(p)]
 
 
 def read_worktree(path: str) -> str | None:
-    full = REPO_ROOT / path
+    full = (ROOT or SCRIPT_ROOT) / path
     try:
         raw = full.read_bytes()
     except OSError:
@@ -86,11 +121,8 @@ def read_worktree(path: str) -> str | None:
 
 
 def read_staged(path: str) -> str | None:
-    proc = subprocess.run(
-        ["git", "show", f":{path}"],
-        cwd=REPO_ROOT,
-        capture_output=True,
-    )
+    # git ls-files / diff 给出的路径以仓库根目录为基准，`:./path` 与之一致。
+    proc = _git("show", f":./{path}", cwd=ROOT or SCRIPT_ROOT)
     if proc.returncode != 0:
         return None
     if b"\0" in proc.stdout[:8000]:
@@ -123,22 +155,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.staged and not args.all:
         for path in staged_files():
-            if not _is_text(os.path.splitext(path)[1]):
-                continue
             text = read_staged(path)
             if text is not None:
                 hits.extend(scan(path, text, allowed))
     else:
         for path in tracked_files():
-            if not _is_text(os.path.splitext(path)[1]):
-                continue
             text = read_worktree(path)
             if text is not None:
                 hits.extend(scan(path, text, allowed))
         if args.all:
             for path in staged_files():
-                if not _is_text(os.path.splitext(path)[1]):
-                    continue
                 text = read_staged(path)
                 if text is not None:
                     hits.extend(scan(path, text, allowed))

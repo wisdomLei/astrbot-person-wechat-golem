@@ -33,9 +33,68 @@ from golem_client import (  # noqa: E402
     message_dedupe_key,
     parse_login_status,
     parse_receipt,
+    read_response_body,
 )
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
+
+
+class ResponseBodyTests(unittest.TestCase):
+    """下载正文必须读尽 EOF，并按 Content-Length 拦截短包。"""
+
+    class FakeContent:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self.chunks = list(chunks)
+
+        async def read(self, _size: int) -> bytes:
+            if not self.chunks:
+                return b""
+            return self.chunks.pop(0)
+
+    class FakeResponse:
+        def __init__(
+            self,
+            chunks: list[bytes],
+            *,
+            content_length: int | None = None,
+            headers: dict[str, str] | None = None,
+        ) -> None:
+            self.content = ResponseBodyTests.FakeContent(chunks)
+            self.content_length = content_length
+            self.headers = headers or {}
+
+    def test_reads_all_chunks_to_eof(self) -> None:
+        response = self.FakeResponse([b"abc", b"def", b""])
+        data = asyncio.run(read_response_body(response, 1024))
+        self.assertEqual(data, b"abcdef")
+
+    def test_matches_content_length(self) -> None:
+        response = self.FakeResponse([b"abc", b"def"], content_length=6)
+        self.assertEqual(asyncio.run(read_response_body(response, 1024)), b"abcdef")
+
+    def test_short_body_raises(self) -> None:
+        response = self.FakeResponse([b"abc"], content_length=6)
+        with self.assertRaises(GolemAPIError) as ctx:
+            asyncio.run(read_response_body(response, 1024))
+        self.assertIn("incomplete media download", str(ctx.exception))
+        self.assertIn("3 of 6", str(ctx.exception))
+
+    def test_content_length_from_header(self) -> None:
+        response = self.FakeResponse(
+            [b"abc"], headers={"Content-Length": "9"}
+        )
+        with self.assertRaises(GolemAPIError):
+            asyncio.run(read_response_body(response, 1024))
+
+    def test_oversized_body_raises(self) -> None:
+        response = self.FakeResponse([b"abc", b"def"])
+        with self.assertRaises(GolemAPIError):
+            asyncio.run(read_response_body(response, 5))
+
+    def test_oversized_content_length_raises_before_read(self) -> None:
+        response = self.FakeResponse([], content_length=99)
+        with self.assertRaises(GolemAPIError):
+            asyncio.run(read_response_body(response, 5))
 
 
 class EnvelopeTests(unittest.TestCase):

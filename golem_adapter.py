@@ -2,7 +2,7 @@
 
 能力：SSE 订阅、私聊/群聊文本与富媒体入站、文本/图片/语音/视频/文件/引用
 出站、群资料与成员缓存、入站/出站撤回、拍一拍、输入状态、按会话主动发送。
-合并转发、朋友圈、支付留给后续版本。
+合并转发记录（type=19）会展开成可读文本；朋友圈、支付留给后续版本。
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ from .golem_host import (
     build_recall_message,
     parse_revoke_notice,
     resolve_host_config,
+    unified_msg_origin_for_recall,
 )
 from .golem_inbound_media import (
     DEFAULT_CACHE_MAX_BYTES,
@@ -57,8 +58,15 @@ from .golem_mapper import (
     parse_inbound,
     unwrap_string,
 )
-from .golem_members import GolemGroupProfile, GolemMemberDirectory
+from .golem_members import (
+    EMPTY_PROFILE,
+    GolemGroupProfile,
+    GolemMember,
+    GolemMemberDirectory,
+)
+from .golem_mention import rewrite_chain_mentions
 from .golem_outbound_media import plan_outbound, send_outbound_plan
+from .golem_recall import lookup_recalled_message, record_recall_notice
 
 DEFAULT_GROUP_CACHE_TTL_S = DEFAULT_GROUP_INFO_CACHE_TTL_S
 MAX_RECEIPTS = 2_000
@@ -127,6 +135,26 @@ WECHAT_GOLEM_CONFIG_METADATA: dict[str, dict[str, Any]] = {
         "hint": "收到语音时调用 Core 的语音转写接口，把文字追加到消息链；失败仍保留 [语音] 占位。宿主也配置了 STT 时建议只开一边。",
         "default": True,
     },
+    "forward_record_render": {
+        "description": "展开合并转发的聊天记录",
+        "type": "bool",
+        "hint": "开启后把 appmsg type=19 的 recorditem 渲染成逐行文本（发送者/时间/正文）附加到消息链；关闭时只保留 [聊天记录] 标题。",
+        "default": True,
+    },
+    "forward_record_max_items": {
+        "description": "合并转发最多展开条数",
+        "type": "int",
+        "hint": "超过该条数的聊天记录只显示前 N 条并标注省略数量；单条正文字符也会截断。",
+        "default": 50,
+        "slider": {"min": 1, "max": 200, "step": 1},
+    },
+    "forward_record_max_images": {
+        "description": "合并转发最多下载图片数",
+        "type": "int",
+        "hint": "按记录顺序最多下载几张图片并附给模型；超出的图片和下载失败只保留 [图片] 占位。0 表示关闭。",
+        "default": 6,
+        "slider": {"min": 0, "max": 20, "step": 1},
+    },
     "media_cache_mb": {
         "description": "入站媒体缓存上限（MB）",
         "type": "int",
@@ -154,6 +182,9 @@ WECHAT_GOLEM_DEFAULT_CONFIG: dict[str, Any] = {
     "download_video": True,
     "download_files": True,
     "transcribe_voice": True,
+    "forward_record_render": True,
+    "forward_record_max_items": 50,
+    "forward_record_max_images": 6,
     "media_cache_mb": DEFAULT_CACHE_MAX_BYTES // (1024 * 1024),
     "media_cache_ttl_h": DEFAULT_CACHE_TTL_S // 3600,
 }
@@ -209,6 +240,9 @@ class GolemPlatformAdapter(Platform):
         self.transcribe_voice = bool(
             platform_config.get("transcribe_voice", True)
         )
+        self.forward_record_render = self.host_config.forward_record_render
+        self.forward_record_max_items = self.host_config.forward_record_max_items
+        self.forward_record_max_images = self.host_config.forward_record_max_images
 
         self.client = GolemClient(
             adapter_id=str(platform_config.get("id") or "wechat_golem"),
@@ -254,6 +288,7 @@ class GolemPlatformAdapter(Platform):
         self._self_wxid = ""
         self._receipts: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._group_names: OrderedDict[str, tuple[str, float]] = OrderedDict()
+        self._profile_tasks: dict[str, asyncio.Task] = {}
         self._first_raw_logged = False
 
     def _int_config(self, key: str, default: int, minimum: int) -> int:
@@ -293,6 +328,121 @@ class GolemPlatformAdapter(Platform):
         避免改动 SSE 消费循环。
         """
         return await self.directory.contact_for(room_id)
+
+    def _cached_member_catalog(self, room_id: str) -> dict[str, GolemMember]:
+        """同步读取群成员目录（含群名片/昵称）；不发起网络请求。"""
+        room = (room_id or "").strip()
+        if not room:
+            return {}
+        cached = getattr(self.directory, "cached_profile", None)
+        if not callable(cached):
+            return {}
+        try:
+            profile = cached(room)
+        except Exception as exc:  # noqa: BLE001 - 目录只是增强
+            logger.debug(
+                "wechat_golem(%s): cached member catalog failed (room=%s): %s",
+                self.meta().id,
+                room,
+                exc,
+            )
+            return {}
+        if not isinstance(profile, GolemGroupProfile):
+            return {}
+        return profile.mention_catalog()
+
+    def _needs_profile_refresh(self, room_id: str) -> bool:
+        checker = getattr(self.directory, "needs_refresh", None)
+        if not callable(checker):
+            return True
+        try:
+            return bool(checker(room_id))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _schedule_profile_refresh(
+        self,
+        room_id: str,
+        *,
+        fallback_name: str = "",
+    ) -> None:
+        """后台预热群资料/成员目录；不阻塞当前消息投递。"""
+        room = (room_id or "").strip()
+        if not room or not self._needs_profile_refresh(room):
+            return
+        existing = self._profile_tasks.get(room)
+        if existing is not None and not existing.done():
+            return
+
+        async def _refresh() -> None:
+            try:
+                await self.directory.group_profile(
+                    room,
+                    fallback_name=fallback_name,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 预热失败不影响消息
+                logger.debug(
+                    "wechat_golem(%s): group profile refresh failed "
+                    "(room=%s): %s",
+                    self.meta().id,
+                    room,
+                    exc,
+                )
+
+        try:
+            task = asyncio.create_task(_refresh())
+        except RuntimeError:
+            # 没有运行中的事件循环（例如同步单测直接调 _handle_inbound）。
+            return
+        self._profile_tasks[room] = task
+
+        def _done(finished: asyncio.Task) -> None:
+            if self._profile_tasks.get(room) is finished:
+                self._profile_tasks.pop(room, None)
+            try:
+                finished.exception()
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+
+        task.add_done_callback(_done)
+
+    async def _cancel_profile_tasks(self) -> None:
+        tasks = list(self._profile_tasks.values())
+        self._profile_tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _group_context(
+        self,
+        room_id: str,
+        *,
+        fallback_name: str = "",
+    ) -> tuple[str, dict[str, str] | None, dict[str, GolemMember] | None]:
+        """取当前缓存的群名/成员表/成员目录，并按需触发后台预热。"""
+        room = (room_id or "").strip()
+        if not room:
+            return "", None, None
+        cached = getattr(self.directory, "cached_profile", None)
+        profile = EMPTY_PROFILE
+        if callable(cached):
+            try:
+                profile = cached(room)
+            except Exception:  # noqa: BLE001
+                profile = EMPTY_PROFILE
+        if not isinstance(profile, GolemGroupProfile):
+            profile = EMPTY_PROFILE
+        group_name = profile.name or self._cached_group_name(room)
+        members = dict(profile.members) if profile.members else None
+        catalog = dict(profile.member_details) if profile.member_details else None
+        self._schedule_profile_refresh(
+            room,
+            fallback_name=group_name or fallback_name,
+        )
+        return group_name, members, catalog
 
     async def get_group(self, group_id: str | None = None, **kwargs) -> Group | None:
         """返回群信息：群名、成员数、成员表（公告暂不放进 Group）。"""
@@ -355,17 +505,54 @@ class GolemPlatformAdapter(Platform):
             _raw_shape(raw),
         )
 
+    def _recall_scope(self, notice) -> str:
+        return unified_msg_origin_for_recall(
+            notice,
+            platform_id=self.meta().id,
+            account_id=self._self_wxid,
+            self_id=self.meta().id,
+        )
+
+    def _lookup_recall_origin(
+        self,
+        notice,
+        *,
+        scope: str | None = None,
+    ) -> dict[str, str] | None:
+        """按撤回目标 ID 去 message_archive 归档反查原文（回退旧 memory_person 副本）。"""
+        resolved_scope = scope if scope is not None else self._recall_scope(notice)
+        try:
+            return lookup_recalled_message(notice.target_message_id, resolved_scope)
+        except Exception as exc:  # noqa: BLE001 - 反查失败不能影响撤回事件
+            logger.warning(
+                "wechat_golem(%s): recall origin lookup failed target=%s: %s",
+                self.meta().id,
+                notice.target_message_id,
+                exc,
+            )
+            return None
+
     def _commit_recall_notice(self, notice, *, group_name: str = "") -> None:
         """把入站撤回通知提交成 AstrBot 事件（空消息链 + golem_event 标记）。"""
         if notice.is_group:
             resolved_name = notice.room_name or group_name
             if resolved_name:
                 self._remember_group_name(notice.room_id, resolved_name)
+        scope = self._recall_scope(notice)
+        origin = self._lookup_recall_origin(notice, scope=scope)
         message = build_recall_message(
             notice,
             self_id=self.meta().id,
             account_id=self._self_wxid,
             group_name=group_name or self._cached_group_name(notice.room_id),
+            origin=origin,
+        )
+        logger.info(
+            "wechat_golem(%s): inbound recall target=%s hit=%s source=%s",
+            self.meta().id,
+            notice.target_message_id,
+            origin is not None,
+            (origin or {}).get("recalled_source", "miss"),
         )
         if message is None:
             logger.debug(
@@ -373,31 +560,29 @@ class GolemPlatformAdapter(Platform):
                 self.meta().id,
             )
             return
-        logger.info(
-            "wechat_golem(%s): inbound recall room=%s room_name=%s session=%s "
-            "target=%s operator=%s text=%s",
+        marker = (message.raw_message or {}).get("golem_event")
+        if isinstance(marker, dict):
+            try:
+                record_recall_notice(
+                    scope,
+                    marker,
+                    timestamp=message.timestamp,
+                )
+            except Exception as exc:  # noqa: BLE001 - 上下文缓存失败不能丢事件
+                logger.warning(
+                    "wechat_golem(%s): recall context record failed target=%s: %s",
+                    self.meta().id,
+                    notice.target_message_id,
+                    exc,
+                )
+        logger.debug(
+            "wechat_golem(%s): inbound recall session=%s target=%s operator=%s",
             self.meta().id,
-            notice.room_id or "-",
-            notice.room_name or group_name or "-",
             message.session_id,
             notice.target_message_id,
             notice.sender_id,
-            notice.text,
         )
         self.commit_event(self.create_event(message))
-
-    def _recall_members_hint(self, raw: dict[str, Any]) -> dict[str, str] | None:
-        """同步入口没拿到成员表时，读 contact/detail 缓存（不发请求）。"""
-        room_id = unwrap_string(raw.get("room_id"))
-        if not room_id:
-            for key in ("sender", "receiver"):
-                value = unwrap_string(raw.get(key))
-                if "@chatroom" in value:
-                    room_id = value
-                    break
-        if not room_id:
-            return None
-        return self.directory.cached_member_table(room_id) or None
 
     def _handle_raw(
         self,
@@ -405,21 +590,23 @@ class GolemPlatformAdapter(Platform):
         *,
         members: dict[str, str] | None = None,
         group_name: str = "",
+        member_catalog: dict[str, GolemMember] | None = None,
     ) -> None:
         self._log_first_raw(raw)
 
         # Core 没有单独的 sync::recall 事件：撤回通知是 type=10002 的普通
         # 消息，正文为 <sysmsg type="revokemsg">。必须在 parse_inbound 之前
         # 识别，否则会被当成不支持的消息类型丢掉。
-        notice = parse_revoke_notice(
-            raw,
-            members=members or self._recall_members_hint(raw),
-        )
+        notice = parse_revoke_notice(raw)
         if notice is not None:
             self._commit_recall_notice(notice, group_name=group_name)
             return
 
-        inbound = parse_inbound(raw, members=members)
+        inbound = parse_inbound(
+            raw,
+            members=members,
+            member_catalog=member_catalog,
+        )
         if inbound is None:
             logger.debug("wechat_golem(%s): skip non-object message.", self.meta().id)
             return
@@ -475,21 +662,23 @@ class GolemPlatformAdapter(Platform):
         *,
         members: dict[str, str] | None = None,
         group_name: str = "",
+        member_catalog: dict[str, GolemMember] | None = None,
     ) -> None:
         """异步入站入口：文本保持旧行为，富媒体走下载/降级流程。"""
         self._log_first_raw(raw)
 
         # 撤回通知是 type=10002 的普通消息，必须先于 parse_inbound 识别，
         # 否则会被下面的“不支持类型”分支丢掉。
-        notice = parse_revoke_notice(
-            raw,
-            members=members or self._recall_members_hint(raw),
-        )
+        notice = parse_revoke_notice(raw)
         if notice is not None:
             self._commit_recall_notice(notice, group_name=group_name)
             return
 
-        inbound = parse_inbound(raw, members=members)
+        inbound = parse_inbound(
+            raw,
+            members=members,
+            member_catalog=member_catalog,
+        )
         if inbound is None:
             logger.debug("wechat_golem(%s): skip non-object message.", self.meta().id)
             return
@@ -543,6 +732,9 @@ class GolemPlatformAdapter(Platform):
                     download_voice=self.download_voice,
                     download_video=self.download_video,
                     download_files=self.download_files,
+                    forward_record_render=self.forward_record_render,
+                    forward_record_max_items=self.forward_record_max_items,
+                    forward_record_max_images=self.forward_record_max_images,
                     group_name=resolved_group_name,
                 )
             except Exception as exc:  # noqa: BLE001 - 解析异常也不能丢事件
@@ -639,8 +831,15 @@ class GolemPlatformAdapter(Platform):
             session.message_type == MessageType.GROUP_MESSAGE
             or receiver.endswith("@chatroom")
         )
+        chain = list(message_chain.chain)
+        if is_group:
+            # 兜底：其他插件/工具只传了 At(qq=...) 没带 name 时，从成员目录
+            # 补上群名片/昵称；目录里没有就保持原样。
+            catalog = self._cached_member_catalog(receiver)
+            if catalog:
+                chain, _ = rewrite_chain_mentions(chain, catalog)
         plan = plan_outbound(
-            message_chain.chain,
+            chain,
             is_group=is_group,
             self_id=self.meta().id,
             self_wxid=self._self_wxid,
@@ -840,6 +1039,26 @@ class GolemPlatformAdapter(Platform):
             except TimeoutError:
                 pass
 
+    async def _handle_stream_raw(self, raw: dict[str, Any]) -> None:
+        """处理 SSE 流里的一条原始消息：群聊先读缓存并按需后台预热目录。"""
+        probe = parse_inbound(raw)
+        members = None
+        member_catalog = None
+        group_name = ""
+        if probe is not None and probe.is_group:
+            # 群名/成员目录只同步读缓存；首次拿到之前先用原名，后台预热
+            # group_profile 写入缓存，后续消息再用群名片，消息投递不被阻塞。
+            group_name, members, member_catalog = self._group_context(
+                probe.room_id,
+                fallback_name=probe.room_name,
+            )
+        await self._handle_inbound(
+            raw,
+            members=members,
+            group_name=group_name,
+            member_catalog=member_catalog,
+        )
+
     async def run(self) -> None:
         logger.info(
             "wechat_golem(%s): starting, core=%s",
@@ -851,19 +1070,7 @@ class GolemPlatformAdapter(Platform):
             async for raw in self.client.stream_messages():
                 if self._shutdown_event.is_set():
                     break
-                probe = parse_inbound(raw)
-                members = None
-                group_name = ""
-                if probe is not None and probe.is_group:
-                    # 一次 contact/detail 同时取群名和成员表，用于解析
-                    # zhangsan/example_user 这类非 wxid 发送人；失败时退化为
-                    # 空表，消息照常按旧规则处理。
-                    group_name, members = await self._contact_for(probe.room_id)
-                await self._handle_inbound(
-                    raw,
-                    members=members,
-                    group_name=group_name,
-                )
+                await self._handle_stream_raw(raw)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -873,6 +1080,7 @@ class GolemPlatformAdapter(Platform):
                 exc,
             )
         finally:
+            await self._cancel_profile_tasks()
             if self._account_task is not None:
                 self._account_task.cancel()
                 try:
@@ -884,6 +1092,7 @@ class GolemPlatformAdapter(Platform):
 
     async def terminate(self) -> None:
         self._shutdown_event.set()
+        await self._cancel_profile_tasks()
         if self._account_task is not None:
             self._account_task.cancel()
             self._account_task = None
@@ -904,6 +1113,9 @@ class GolemPlatformAdapter(Platform):
                 "download_video": self.download_video,
                 "download_files": self.download_files,
                 "transcribe_voice": self.transcribe_voice,
+                "forward_record_render": self.forward_record_render,
+                "forward_record_max_items": self.forward_record_max_items,
+                "forward_record_max_images": self.forward_record_max_images,
                 "cache_max_mb": self._int_config(
                     "media_cache_mb",
                     DEFAULT_CACHE_MAX_BYTES // (1024 * 1024),

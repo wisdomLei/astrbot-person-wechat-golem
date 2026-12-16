@@ -454,6 +454,51 @@ def parse_contact_details(data: Any) -> dict[str, dict[str, Any]]:
     return result
 
 
+async def read_response_body(response: Any, max_bytes: int) -> bytes:
+    """分块读到 EOF，并校验未超过上限、未短于 Content-Length。
+
+    aiohttp 的 ``response.content.read(max_bytes + 1)`` 在服务端提前断开时
+    仍会返回已收到的前缀；若响应带 Content-Length，这里将其与实际读取
+    长度比对，提前发现截断的媒体响应。
+    """
+    expected: int | None = None
+    content_length = getattr(response, "content_length", None)
+    if content_length is None:
+        headers = getattr(response, "headers", None) or {}
+        raw_length = headers.get("Content-Length")
+        if raw_length is not None:
+            try:
+                content_length = int(raw_length)
+            except (TypeError, ValueError):
+                content_length = None
+    if content_length is not None:
+        try:
+            parsed_length = int(content_length)
+        except (TypeError, ValueError):
+            parsed_length = -1
+        if parsed_length >= 0:
+            expected = parsed_length
+            if expected > max_bytes:
+                raise GolemAPIError(0, "media exceeds size limit")
+    content = response.content
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await content.read(64 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise GolemAPIError(0, "media exceeds size limit")
+        chunks.append(chunk)
+    if expected is not None and total < expected:
+        raise GolemAPIError(
+            0,
+            f"incomplete media download: got {total} of {expected} bytes",
+        )
+    return b"".join(chunks)
+
+
 class GolemClient:
     """一个 Golem Core 实例的 HTTP 客户端。"""
 
@@ -719,9 +764,7 @@ class GolemClient:
                         response.status,
                         f"download failed: HTTP {response.status}: {text[:200]}",
                     )
-                data = await response.content.read(max_bytes + 1)
-                if len(data) > max_bytes:
-                    raise GolemAPIError(0, "media exceeds size limit")
+                data = await read_response_body(response, max_bytes)
                 return data, response.headers.get("Content-Type", "")
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise GolemError(f"download failed: {exc}") from exc
@@ -751,19 +794,21 @@ class GolemClient:
                 headers=self._headers(accept=accept),
                 timeout=aiohttp.ClientTimeout(total=timeout),
             ) as response:
-                data = await response.content.read(max_bytes + 1)
-                content_type = response.headers.get("Content-Type", "")
                 if response.status >= 400:
+                    try:
+                        error_body = await read_response_body(response, max_bytes)
+                    except GolemAPIError:
+                        error_body = b""
                     raise GolemAPIError(
                         response.status,
                         f"download failed: HTTP {response.status}: "
-                        f"{data[:200]!r}",
+                        f"{error_body[:200]!r}",
                     )
+                data = await read_response_body(response, max_bytes)
+                content_type = response.headers.get("Content-Type", "")
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise GolemError(f"GET {path} failed: {exc}") from exc
 
-        if len(data) > max_bytes:
-            raise GolemAPIError(0, "media exceeds size limit")
         if content_type.lower().startswith("application/json"):
             try:
                 parsed = json.loads(data.decode("utf-8", "replace"))
@@ -801,17 +846,15 @@ class GolemClient:
                 headers={"Accept": "*/*"},
                 timeout=aiohttp.ClientTimeout(total=timeout),
             ) as response:
-                data = await response.content.read(max_bytes + 1)
-                content_type = response.headers.get("Content-Type", "")
                 if response.status >= 400:
                     raise GolemAPIError(
                         response.status,
                         f"external download HTTP {response.status}",
                     )
+                data = await read_response_body(response, max_bytes)
+                content_type = response.headers.get("Content-Type", "")
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise GolemError(f"external download failed: {exc}") from exc
-        if len(data) > max_bytes:
-            raise GolemAPIError(0, "external media exceeds size limit")
         return data, content_type
 
     async def download_cdn_media(

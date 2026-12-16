@@ -1,8 +1,8 @@
 """守护测试：仓库里不允许出现真实 wxid / 群 id / 本机用户目录。
 
 真实标识是调试时最容易漏进去的东西：贴一段线上日志到 fixture，测试是绿的，
-但真实账号和群号就进了公开仓库。这里每次跑测试都会扫一遍，
-出现 allowlist（tests/leak_allowlist.txt）之外的 wxid / 群 id 就失败。
+但真实账号和群号就进了公开仓库。这里每次跑测试都会扫一遍仓库，出现 allowlist
+（tests/leak_allowlist.txt）之外的 wxid / 群 id / 本机路径就失败。
 """
 
 from __future__ import annotations
@@ -24,11 +24,13 @@ class NoLeakedIdentifiersTest(unittest.TestCase):
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(
             proc.returncode,
             0,
-            "仓库里出现了疑似真实标识：\n" + proc.stdout + proc.stderr,
+            "仓库里出现了疑似真实标识：\n" + (proc.stdout or "") + (proc.stderr or ""),
         )
 
 

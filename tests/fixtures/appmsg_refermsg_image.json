@@ -1,0 +1,17 @@
+{
+  "sender": {
+    "value": "wxid_sender"
+  },
+  "receiver": {
+    "value": "wxid_bot"
+  },
+  "room_id": "123@chatroom",
+  "room_name": "测试群",
+  "create_time": 1700000000,
+  "id": 1008,
+  "new_id": 2008,
+  "type": 49,
+  "content": {
+    "value": "wxid_sender:\n<?xml version=\"1.0\"?>\n<msg>\n\t<appmsg>\n\t\t<title>史官 记录 风景 自拍</title>\n\t\t<type>57</type>\n\t\t<refermsg>\n\t\t\t<type>3</type>\n\t\t\t<svrid>3333333333333333333</svrid>\n\t\t\t<newid>4444444444444444444</newid>\n\t\t\t<fromusr>123@chatroom</fromusr>\n\t\t\t<chatusr>wxid_other</chatusr>\n\t\t\t<displayname>张三</displayname>\n\t\t\t<createtime>1796949691</createtime>\n\t\t\t<msgsource>&lt;msgsource /&gt;</msgsource>\n\t\t\t<content>&lt;msg&gt;&lt;img cdnbigimgurl=\"https://cdn.example.com/quoted-big.jpg\" cdnmidimgurl=\"https://cdn.example.com/quoted-mid.jpg\" cdnthumburl=\"https://cdn.example.com/quoted-thumb.jpg\" aeskey=\"a1b2c3d4e5f60718293a4b5c6d7e8f90\" cdnthumbaeskey=\"fedcba9876543210fedcba9876543210\" length=\"4096\" cdnthumblength=\"512\" cdnbigimgmd5=\"deadbeefdeadbeef\"&gt;&lt;/img&gt;&lt;/msg&gt;</content>\n\t\t</refermsg>\n\t\t<appattach />\n\t</appmsg>\n</msg>\n"
+  }
+}

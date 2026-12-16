@@ -1,4 +1,4 @@
-# 允许出现在仓库里的占位符清单（由 tools/check_no_leaks.py 读取）
+# 允许出现在仓库里的占位符清单（由 plugins/wechat_golem/tools/check_no_leaks.py 读取）
 #
 # 规则：仓库里出现的 wxid_xxx / NNN@chatroom 必须在这一份清单里，
 # 否则 check_no_leaks 失败（pre-commit 会拦截提交）。
@@ -25,3 +25,6 @@ wxid_s
 wxid_xxx
 wxid_only
 wxid_legacy
+wxid_abc
+wxid_abc123
+wxid_wife

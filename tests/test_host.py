@@ -11,11 +11,10 @@ from pathlib import Path
 
 os.environ.setdefault("ASTRBOT_ROOT", tempfile.mkdtemp(prefix="astrbot-golem-test-"))
 
-PLUGIN_ROOT = Path(__file__).resolve().parents[1]
-REPO_ROOT = PLUGIN_ROOT.parents[1]
-for path in (str(PLUGIN_ROOT), str(REPO_ROOT)):
-    if path not in sys.path:
-        sys.path.insert(0, path)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _bootstrap import PLUGIN_ROOT, ensure_plugin_importable  # noqa: E402
+
+ensure_plugin_importable()
 
 from astrbot.api.message_components import Plain, Poke  # noqa: E402
 from astrbot.api.platform import MessageType  # noqa: E402
@@ -59,24 +58,6 @@ GROUP_REVOKE = {
     "type": 10002,
 }
 
-# 线上真实形状：群消息的 sender 是房间号，撤回人只在正文前缀里。
-GROUP_REVOKE_WITH_OPERATOR = {
-    "content": {
-        "value": "wxid_sender:\n"
-        '<sysmsg type="revokemsg"><revokemsg>'
-        "<session>456@chatroom</session>"
-        "<msgid>397134030</msgid><newmsgid>456000000000000001</newmsgid>"
-        '<replacemsg><![CDATA["张三" 撤回了一条消息]]></replacemsg>'
-        "</revokemsg></sysmsg>"
-    },
-    "create_time": 1700000002,
-    "id": 3,
-    "new_id": 4560000000000000,
-    "sender": {"value": "456@chatroom"},
-    "receiver": {"value": "wxid_bot"},
-    "type": 10002,
-}
-
 
 class RevokeNoticeTests(unittest.TestCase):
     def test_parse_self_revoke(self) -> None:
@@ -99,62 +80,6 @@ class RevokeNoticeTests(unittest.TestCase):
         self.assertEqual(notice.room_id, "123@chatroom")
         self.assertEqual(notice.target_message_id, "998877")
         self.assertIn("撤回了一条消息", notice.text)
-
-    def test_group_revoke_operator_from_content_prefix(self) -> None:
-        # 线上复现：sender 是房间号，操作人必须从正文前缀取。
-        notice = parse_revoke_notice(GROUP_REVOKE_WITH_OPERATOR)
-        assert notice is not None
-        self.assertEqual(notice.sender_id, "wxid_sender")
-        self.assertEqual(notice.room_id, "456@chatroom")
-        self.assertEqual(notice.target_message_id, "456000000000000001")
-
-        message = build_recall_message(notice, self_id="wxid_bot")
-        assert message is not None
-        self.assertEqual(message.session_id, "456@chatroom")
-        self.assertEqual(message.sender.user_id, "wxid_sender")
-        self.assertEqual(message.message, [])
-        marker = message.raw_message["golem_event"]
-        self.assertEqual(marker["operator_id"], "wxid_sender")
-        self.assertEqual(marker["author_id"], "wxid_sender")
-        self.assertEqual(marker["target_message_id"], "456000000000000001")
-
-    def test_group_revoke_alias_prefix_resolves_via_members(self) -> None:
-        # 前缀是群昵称时按成员表反查出 wxid。
-        raw = dict(GROUP_REVOKE_WITH_OPERATOR)
-        raw["content"] = {
-            "value": "张三:\n" + GROUP_REVOKE_WITH_OPERATOR["content"]["value"].split("\n", 1)[1]
-        }
-        notice = parse_revoke_notice(
-            raw,
-            members={"wxid_sender": "张三"},
-        )
-        assert notice is not None
-        self.assertEqual(notice.sender_id, "wxid_sender")
-        self.assertEqual(notice.sender_name, "张三")
-
-    def test_group_revoke_alias_username_resolves_via_members(self) -> None:
-        # 与 golem_mapper 一致：前缀命中成员 username 时它就是身份。
-        raw = dict(GROUP_REVOKE_WITH_OPERATOR)
-        raw["content"] = {
-            "value": "zhangsan:\n" + GROUP_REVOKE_WITH_OPERATOR["content"]["value"].split("\n", 1)[1]
-        }
-        notice = parse_revoke_notice(raw, members={"zhangsan": "张三"})
-        assert notice is not None
-        self.assertEqual(notice.sender_id, "zhangsan")
-        self.assertEqual(notice.sender_name, "张三")
-
-    def test_group_revoke_unresolved_alias_does_not_raise(self) -> None:
-        raw = dict(GROUP_REVOKE_WITH_OPERATOR)
-        raw["content"] = {
-            "value": "无名昵称:\n" + GROUP_REVOKE_WITH_OPERATOR["content"]["value"].split("\n", 1)[1]
-        }
-        notice = parse_revoke_notice(raw, members={})
-        assert notice is not None
-        self.assertEqual(notice.sender_id, "无名昵称")
-        self.assertEqual(notice.sender_name, "无名昵称")
-        message = build_recall_message(notice, self_id="wxid_bot")
-        assert message is not None
-        self.assertEqual(message.session_id, "456@chatroom")
 
     def test_parse_escaped_and_json_content(self) -> None:
         raw = {
@@ -247,8 +172,6 @@ class RecallMessageTests(unittest.TestCase):
         assert message is not None
         self.assertEqual(message.type, MessageType.FRIEND_MESSAGE)
         self.assertEqual(message.session_id, "wxid_friend")
-        self.assertEqual(notice.sender_id, "wxid_friend")
-        self.assertEqual(message.sender.user_id, "wxid_friend")
 
     def test_self_recall_uses_receiver_as_session(self) -> None:
         notice = parse_revoke_notice(SELF_REVOKE)
@@ -391,6 +314,8 @@ class HostConfigTests(unittest.TestCase):
         self.assertTrue(config.download_voice)
         self.assertTrue(config.download_video)
         self.assertTrue(config.download_files)
+        self.assertTrue(config.forward_record_render)
+        self.assertEqual(config.forward_record_max_items, 50)
 
     def test_coerces_strings_and_clamps_values(self) -> None:
         config = resolve_host_config(
@@ -402,6 +327,8 @@ class HostConfigTests(unittest.TestCase):
                 "download_voice": 0,
                 "download_video": "no",
                 "download_files": "off",
+                "forward_record_render": "false",
+                "forward_record_max_items": "20",
             }
         )
         self.assertEqual(config.base_url, "http://core:18080")
@@ -411,6 +338,8 @@ class HostConfigTests(unittest.TestCase):
         self.assertFalse(config.download_voice)
         self.assertFalse(config.download_video)
         self.assertFalse(config.download_files)
+        self.assertFalse(config.forward_record_render)
+        self.assertEqual(config.forward_record_max_items, 20)
 
     def test_invalid_numbers_fall_back_to_defaults(self) -> None:
         config = resolve_host_config(

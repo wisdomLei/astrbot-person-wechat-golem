@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import sys
@@ -18,11 +19,10 @@ from pathlib import Path
 
 os.environ.setdefault("ASTRBOT_ROOT", tempfile.mkdtemp(prefix="astrbot-golem-test-"))
 
-PLUGIN_ROOT = Path(__file__).resolve().parents[1]
-REPO_ROOT = PLUGIN_ROOT.parents[1]
-for path in (str(PLUGIN_ROOT), str(REPO_ROOT)):
-    if path not in sys.path:
-        sys.path.insert(0, path)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _bootstrap import PLUGIN_ROOT, ensure_plugin_importable  # noqa: E402
+
+ensure_plugin_importable()
 
 from astrbot.api.message_components import (  # noqa: E402
     At,
@@ -39,13 +39,38 @@ from plugins.wechat_golem.golem_inbound_media import (  # noqa: E402
     InboundMediaService,
     build_rich_message,
     mention_components,
+    parse_forward_record,
     parse_rich_inbound,
+    render_forward_record,
 )
 from plugins.wechat_golem.golem_mapper import parse_inbound  # noqa: E402
 
+from PIL import Image as PILImage  # noqa: E402
+
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
-PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
-GIF = b"GIF89a" + b"\x00" * 32
+
+
+def _encode_image(fmt: str, size: tuple[int, int] = (8, 8)) -> bytes:
+    image = PILImage.new("RGB", size)
+    pixels = image.load()
+    assert pixels is not None
+    for y in range(size[1]):
+        for x in range(size[0]):
+            pixels[x, y] = ((x * 37) % 256, (y * 53) % 256, ((x + y) * 29) % 256)
+    buffer = io.BytesIO()
+    image.save(buffer, format=fmt)
+    return buffer.getvalue()
+
+
+PNG = _encode_image("PNG")
+GIF = _encode_image("GIF")
+JPEG = _encode_image("JPEG", size=(64, 64))
+TRUNCATED_JPEG = JPEG[: max(32, len(JPEG) * 2 // 3)]
+
+
+def _assert_full_decode(data: bytes) -> None:
+    with PILImage.open(io.BytesIO(data)) as image:
+        image.load()
 
 
 def load_fixture(name: str) -> dict:
@@ -63,12 +88,16 @@ class FakeClient:
         transcript: str = "",
         transcribe_fail: bool = False,
         payloads: dict[str, bytes] | None = None,
+        cdn_payloads: dict[str, bytes] | None = None,
+        content_types: dict[str, str] | None = None,
     ) -> None:
         self.fail = fail
         self.cdn_fail = cdn_fail
         self.transcript = transcript
         self.transcribe_fail = transcribe_fail
         self.payloads = payloads or {}
+        self.cdn_payloads = cdn_payloads or {}
+        self.content_types = content_types or {}
         self.calls: list[tuple[str, tuple, dict]] = []
 
     def _check(self, kind: str) -> bytes:
@@ -80,7 +109,8 @@ class FakeClient:
         self.calls.append(("cdn", (kind, file_id, key), {"name": name}))
         if self.fail or self.cdn_fail:
             raise RuntimeError("cdn download failed")
-        return self._check(kind), "image/png"
+        data = self.cdn_payloads.get(file_id, self.payloads.get(kind, b"data"))
+        return data, self.content_types.get(kind, "image/png")
 
     async def download_external(self, url, *, max_bytes=None, timeout=60.0):
         self.calls.append(("external", (url,), {}))
@@ -94,7 +124,7 @@ class FakeClient:
         self.calls.append(("old_image", (message_id, new_id, sender, size), {}))
         if self.fail:
             raise RuntimeError("old image download failed")
-        return self._check("old_image"), ""
+        return self._check("old_image"), self.content_types.get("old_image", "")
 
     async def download_voice(
         self, message_id, new_id, size, *, name="voice.silk", max_bytes=None
@@ -124,6 +154,7 @@ class MediaTestCase(unittest.TestCase):
             root=self.root,
             cache_max_bytes=1024 * 1024,
             cache_ttl_s=3600,
+            forward_index_root=self.root / "forward_records",
         )
 
     def build(
@@ -137,6 +168,8 @@ class MediaTestCase(unittest.TestCase):
         download_voice: bool = True,
         download_video: bool = True,
         download_files: bool = True,
+        forward_record_render: bool = True,
+        forward_record_max_items: int = 50,
     ):
         inbound = parse_inbound(load_fixture(fixture), members=members)
         assert inbound is not None
@@ -152,6 +185,8 @@ class MediaTestCase(unittest.TestCase):
                 download_voice=download_voice,
                 download_video=download_video,
                 download_files=download_files,
+                forward_record_render=forward_record_render,
+                forward_record_max_items=forward_record_max_items,
             )
         )
 
@@ -184,6 +219,43 @@ class ImageTests(MediaTestCase):
         self.assertEqual(len(message.message), 1)
         self.assertIsInstance(message.message[0], Plain)
         self.assertEqual(message.message[0].text, "[图片]")
+
+    def test_truncated_image_switches_to_next_source(self) -> None:
+        client = FakeClient(
+            cdn_payloads={
+                "midfileid": TRUNCATED_JPEG,
+                "thumbfileid": PNG,
+            },
+            content_types={"image": "image/jpeg"},
+        )
+        message = self.build("image_message.json", client)
+        assert message is not None
+        images = [item for item in message.message if isinstance(item, Image)]
+        self.assertEqual(len(images), 1)
+        self.assertEqual(Path(images[0].path).read_bytes(), PNG)
+        cdn_calls = [call for call in client.calls if call[0] == "cdn"]
+        self.assertEqual(len(cdn_calls), 2)
+        self.assertEqual(cdn_calls[0][1][1], "midfileid")
+        self.assertEqual(cdn_calls[1][1][1], "thumbfileid")
+
+    def test_truncated_all_sources_reencodes_fallback(self) -> None:
+        # 主来源截断后继续尝试其它来源；全部只拿到截断图时重编码兜底。
+        client = FakeClient(
+            cdn_fail=True,
+            payloads={"old_image": TRUNCATED_JPEG},
+            content_types={"old_image": "image/jpeg"},
+        )
+        with unittest.mock.patch(
+            "plugins.wechat_golem.golem_inbound_media.logger.warning"
+        ) as warn:
+            message = self.build("image_message.json", client)
+        assert message is not None
+        images = [item for item in message.message if isinstance(item, Image)]
+        self.assertEqual(len(images), 1)
+        saved = Path(images[0].path).read_bytes()
+        _assert_full_decode(saved)
+        self.assertTrue(saved.startswith((b"\xff\xd8\xff", b"\x89PNG")))
+        self.assertTrue(warn.called)
 
     def test_private_image_without_text_still_events(self) -> None:
         client = FakeClient(payloads={"image": PNG})
@@ -472,6 +544,220 @@ class AppmsgTests(MediaTestCase):
         self.assertTrue(any(isinstance(item, File) for item in message.message))
 
 
+class ForwardRecordTests(MediaTestCase):
+    """合并转发聊天记录（appmsg type=19）的解析与渲染。"""
+
+    def forward_raw(self, title: str, body: str) -> dict:
+        return {
+            "id": 40,
+            "new_id": 41,
+            "type": 49,
+            "content": {
+                "value": (
+                    "wxid_sender:\n<msg><appmsg>"
+                    f"<title>{title}</title><type>19</type>{body}"
+                    "</appmsg></msg>"
+                )
+            },
+            "sender": {"value": "wxid_sender"},
+            "receiver": {"value": "wxid_bot"},
+        }
+
+    def build_raw(self, raw: dict, **kwargs):
+        inbound = parse_inbound(raw)
+        assert inbound is not None
+        return asyncio.run(
+            build_rich_message(
+                inbound,
+                self_id="astrbot",
+                self_wxid="wxid_bot",
+                media=self.service(FakeClient()),
+                **kwargs,
+            )
+        )
+
+    def test_text_image_and_link_items_are_rendered(self) -> None:
+        message = self.build("appmsg_forward_record.json", FakeClient())
+        assert message is not None
+        lines = message.message_str.splitlines()
+        self.assertEqual(lines[0], "[聊天记录] 群聊的聊天记录")
+        self.assertIn("- [甲 19:55] 你好", lines)
+        self.assertIn("- [乙 19:56] [图片]", lines)
+        self.assertIn("- [乙 19:57] [链接] 一篇文章", lines)
+        self.assertIsInstance(message.message[0], Plain)
+
+    def test_switch_off_keeps_existing_placeholder(self) -> None:
+        message = self.build(
+            "appmsg_forward_record.json",
+            FakeClient(),
+            forward_record_render=False,
+        )
+        assert message is not None
+        self.assertEqual(message.message_str, "[聊天记录] 群聊的聊天记录")
+        self.assertNotIn("- [", message.message_str)
+
+    def test_max_items_config_truncates_and_notes_omitted(self) -> None:
+        message = self.build(
+            "appmsg_forward_record.json",
+            FakeClient(),
+            forward_record_max_items=2,
+        )
+        assert message is not None
+        lines = message.message_str.splitlines()
+        self.assertEqual(lines[0], "[聊天记录] 群聊的聊天记录")
+        self.assertEqual(sum(1 for line in lines if line.startswith("- ")), 2)
+        self.assertEqual(lines[-1], "…（已省略 1 条）")
+
+    def test_empty_recorditem_keeps_header_only(self) -> None:
+        message = self.build_raw(
+            self.forward_raw("空记录", "<recorditem></recorditem>")
+        )
+        assert message is not None
+        self.assertEqual(message.message_str, "[聊天记录] 空记录")
+
+    def test_bad_nested_xml_degrades_to_header(self) -> None:
+        # 外层 XML 合法，CDATA 里的记录结构坏掉：不渲染条目，也不抛异常。
+        body = (
+            "<recorditem><![CDATA[<recordinfo><title>坏</title><datalist>"
+            "<dataitem>oops</datalist></recordinfo>]]></recorditem>"
+        )
+        message = self.build_raw(self.forward_raw("坏记录", body))
+        assert message is not None
+        self.assertEqual(message.message_str, "[聊天记录] 坏记录")
+
+    def test_malformed_outer_xml_still_keeps_title(self) -> None:
+        raw = {
+            "id": 50,
+            "new_id": 51,
+            "type": 49,
+            "content": {
+                "value": "wxid_sender:\n<msg><appmsg><title>残缺记录</title><type>19</type>"
+            },
+            "sender": {"value": "wxid_sender"},
+            "receiver": {"value": "wxid_bot"},
+        }
+        message = self.build_raw(raw)
+        assert message is not None
+        self.assertIn("残缺记录", message.message_str)
+        self.assertNotIn("<", message.message_str)
+
+    def test_nested_record_expands_one_level_only(self) -> None:
+        inner = (
+            "<recordinfo><title>子记录</title><datalist count=\"1\">"
+            "<dataitem datatype=\"1\"><datadesc>子消息</datadesc>"
+            "<sourcename>子甲</sourcename><sourcetime>2026-11-23 20:01:00</sourcetime>"
+            "</dataitem></datalist></recordinfo>"
+        )
+        body = (
+            "<recorditem><recordinfo><title>外层记录</title><datalist count=\"2\">"
+            "<dataitem datatype=\"1\"><datadesc>外层消息</datadesc>"
+            "<sourcename>甲</sourcename><sourcetime>2026-11-23 19:55:00</sourcetime>"
+            "</dataitem>"
+            "<dataitem datatype=\"1\"><datadesc>嵌套</datadesc>"
+            "<sourcename>甲</sourcename><sourcetime>2026-11-23 19:56:00</sourcetime>"
+            f"{inner}</dataitem></datalist></recordinfo></recorditem>"
+        )
+        message = self.build_raw(self.forward_raw("外层记录", body))
+        assert message is not None
+        lines = message.message_str.splitlines()
+        self.assertIn("- [甲 19:56] [聊天记录] 子记录（1条）", lines)
+        self.assertIn("  - [子甲 20:01] 子消息", lines)
+
+    def test_long_record_truncates_total_length(self) -> None:
+        payload = "长" * 800
+        items = "".join(
+            f"<dataitem datatype=\"1\"><datadesc>{payload}</datadesc>"
+            f"<sourcename>甲</sourcename><sourcetime>2026-11-23 19:55:31</sourcetime>"
+            "</dataitem>"
+            for _ in range(30)
+        )
+        body = (
+            f"<recorditem><title>大记录</title><datalist count=\"30\">{items}"
+            "</datalist></recorditem>"
+        )
+        message = self.build_raw(self.forward_raw("大记录", body))
+        assert message is not None
+        self.assertIn("…（已省略", message.message_str)
+        self.assertLess(len(message.message_str), 9000)
+        item_lines = [
+            line for line in message.message_str.splitlines()
+            if line.startswith("- ")
+        ]
+        self.assertTrue(item_lines)
+        self.assertTrue(item_lines[0].endswith("…"))
+        self.assertLessEqual(len(item_lines[0]), 530)
+
+    def test_parse_forward_record_handles_cdata_and_types(self) -> None:
+        record_xml = (
+            "<recordinfo><title>记录</title><datalist count=\"4\">"
+            "<dataitem datatype=\"2\"></dataitem>"
+            "<dataitem datatype=\"4\"><datadesc>[视频]</datadesc></dataitem>"
+            "<dataitem datatype=\"5\"><datatitle>标题</datatitle></dataitem>"
+            "<dataitem datatype=\"1\"><datadesc>正文</datadesc></dataitem>"
+            "</datalist></recordinfo>"
+        )
+        record = parse_forward_record(
+            f"<msg><appmsg><title>记录</title><type>19</type>"
+            f"<recorditem><![CDATA[{record_xml}]]></recorditem></appmsg></msg>"
+        )
+        assert record is not None
+        self.assertEqual([item.text for item in record.items], [
+            "[图片]", "[视频]", "[链接] 标题", "正文",
+        ])
+        self.assertEqual(record.count, 4)
+
+    def test_quoted_forward_record_expands(self) -> None:
+        record_xml = (
+            "<msg><appmsg><title>群聊的聊天记录</title><type>19</type><recorditem>"
+            "<recordinfo><title>群聊的聊天记录</title><datalist count=\"1\">"
+            "<dataitem datatype=\"2\"><datadesc>[图片]</datadesc>"
+            "<sourcename>乙</sourcename><sourcetime>2026-11-23 19:56:02</sourcetime>"
+            "</dataitem></datalist></recordinfo></recorditem></appmsg></msg>"
+        )
+        escaped = (
+            record_xml.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+        )
+        raw = {
+            "id": 60,
+            "new_id": 61,
+            "type": 49,
+            "content": {
+                "value": (
+                    "wxid_sender:\n<msg><appmsg><title>这啥</title><type>57</type>"
+                    "<refermsg><type>49</type><displayname>甲</displayname>"
+                    "<chatusr>wxid_other</chatusr>"
+                    f"<content>{escaped}</content></refermsg></appmsg></msg>"
+                )
+            },
+            "sender": {"value": "wxid_sender"},
+            "receiver": {"value": "wxid_bot"},
+        }
+        message = self.build_raw(raw)
+        assert message is not None
+        reply = message.message[0]
+        self.assertIsInstance(reply, Reply)
+        self.assertIn("[聊天记录] 群聊的聊天记录", reply.message_str)
+        self.assertIn("- [乙 19:56] [图片]", reply.message_str)
+
+        off = self.build_raw(raw, forward_record_render=False)
+        assert off is not None
+        self.assertEqual(off.message[0].message_str, "[聊天记录] 群聊的聊天记录")
+
+    def test_render_never_outputs_raw_xml(self) -> None:
+        items = (
+            "<dataitem datatype=\"1\"><datadesc>&lt;msg&gt;原始&lt;/msg&gt;</datadesc>"
+            "<sourcename>甲</sourcename><sourcetime>2026-11-23 19:55:31</sourcetime>"
+            "</dataitem>"
+        )
+        body = f"<recorditem><title>记录</title><datalist count=\"1\">{items}</datalist></recorditem>"
+        message = self.build_raw(self.forward_raw("记录", body))
+        assert message is not None
+        self.assertNotIn("<msg", message.message_str)
+        self.assertNotIn("原始", message.message_str)
+
+
 class QuoteTests(MediaTestCase):
     def test_quote_becomes_reply_at_head_and_wakes_bot(self) -> None:
         message = self.build("appmsg_refermsg.json", FakeClient())
@@ -519,6 +805,444 @@ class QuoteTests(MediaTestCase):
         self.assertIsInstance(reply, Reply)
         self.assertEqual(str(reply.sender_id), "wxid_other")
         self.assertEqual(reply.sender_nickname, "张三")
+
+
+class QuotedImageTests(MediaTestCase):
+    """引用图片：refermsg/content 里的 <img> 与直接发图共用下载链路。"""
+
+    def test_quoted_image_downloads_from_public_url(self) -> None:
+        client = FakeClient(payloads={"emoji": PNG})
+        message = self.build("appmsg_refermsg_image.json", client)
+        assert message is not None
+        self.assertEqual(message.message_str, "史官 记录 风景 自拍")
+
+        reply = message.message[0]
+        self.assertIsInstance(reply, Reply)
+        self.assertEqual(str(reply.id), "3333333333333333333")
+        self.assertEqual(str(reply.sender_id), "wxid_other")
+        images = [item for item in reply.chain if isinstance(item, Image)]
+        self.assertEqual(len(images), 1)
+        self.assertEqual(Path(images[0].path).read_bytes(), PNG)
+        self.assertEqual(
+            client.calls,
+            [("external", ("https://cdn.example.com/quoted-big.jpg",), {})],
+        )
+        self.assertEqual(message.quoted_media_kind, "image")
+        self.assertEqual(message.quoted_media_state, "fetched")
+        self.assertEqual(message.quoted_media_type, "3")
+
+        inbound = parse_inbound(load_fixture("appmsg_refermsg_image.json"))
+        assert inbound is not None
+        parsed = parse_rich_inbound(inbound, self_id="astrbot", self_wxid="wxid_bot")
+        quote = parsed.quote
+        assert quote is not None
+        self.assertEqual(quote.media_kind, "image")
+        self.assertEqual(len(quote.media), 1)
+        spec = quote.media[0]
+        self.assertEqual(spec.kind, "image")
+        self.assertEqual(spec.url, "https://cdn.example.com/quoted-big.jpg")
+        self.assertEqual(len(spec.key), 32)
+        self.assertEqual(spec.size, 4096)
+        self.assertEqual(spec.message_id, 3333333333333333333)
+        self.assertEqual(spec.new_id, 4444444444444444444)
+        self.assertEqual(spec.sender, "wxid_other")
+
+    def test_quoted_image_uses_cdn_id_and_aeskey(self) -> None:
+        client = FakeClient(payloads={"image": PNG})
+        message = self.build("appmsg_refermsg_image_cdn.json", client)
+        assert message is not None
+        reply = message.message[0]
+        self.assertIsInstance(reply, Reply)
+        self.assertTrue(any(isinstance(item, Image) for item in reply.chain))
+        self.assertEqual(message.quoted_media_state, "fetched")
+
+        inbound = parse_inbound(load_fixture("appmsg_refermsg_image_cdn.json"))
+        assert inbound is not None
+        parsed = parse_rich_inbound(inbound, self_id="astrbot", self_wxid="wxid_bot")
+        assert parsed.quote is not None
+        spec = parsed.quote.media[0]
+        # 没有 HTTP URL 时保留不透明 file id + 缩略图兜底对。
+        self.assertEqual(spec.url, "")
+        self.assertEqual(spec.file_id, "305f020100044b30490201000204aa9acd7e")
+        self.assertEqual(spec.alt_file_id, "305f020100044b30490201000204aa9acd7f")
+        self.assertEqual(len(spec.key), 32)
+        self.assertEqual(len(spec.alt_key), 32)
+        self.assertEqual(
+            client.calls,
+            [("cdn", ("image", spec.file_id, spec.key), {"name": ""})],
+        )
+
+    def test_quoted_image_truncated_switches_to_alt_cdn(self) -> None:
+        inbound = parse_inbound(load_fixture("appmsg_refermsg_image_cdn.json"))
+        assert inbound is not None
+        parsed = parse_rich_inbound(inbound, self_id="astrbot", self_wxid="wxid_bot")
+        assert parsed.quote is not None
+        spec = parsed.quote.media[0]
+        self.assertTrue(spec.alt_file_id)
+        client = FakeClient(
+            cdn_payloads={
+                spec.file_id: TRUNCATED_JPEG,
+                spec.alt_file_id: PNG,
+            },
+            content_types={"image": "image/jpeg"},
+        )
+        message = self.build("appmsg_refermsg_image_cdn.json", client)
+        assert message is not None
+        reply = message.message[0]
+        self.assertIsInstance(reply, Reply)
+        images = [item for item in reply.chain if isinstance(item, Image)]
+        self.assertEqual(len(images), 1)
+        _assert_full_decode(Path(images[0].path).read_bytes())
+        self.assertEqual(message.quoted_media_state, "fetched")
+        cdn_calls = [call for call in client.calls if call[0] == "cdn"]
+        self.assertEqual(len(cdn_calls), 2)
+        self.assertEqual(cdn_calls[0][1][1], spec.file_id)
+        self.assertEqual(cdn_calls[1][1][1], spec.alt_file_id)
+
+    def test_quoted_image_truncated_all_sources_reencodes_fallback(self) -> None:
+        inbound = parse_inbound(load_fixture("appmsg_refermsg_image_cdn.json"))
+        assert inbound is not None
+        parsed = parse_rich_inbound(inbound, self_id="astrbot", self_wxid="wxid_bot")
+        assert parsed.quote is not None
+        spec = parsed.quote.media[0]
+        client = FakeClient(
+            cdn_payloads={
+                spec.file_id: TRUNCATED_JPEG,
+                spec.alt_file_id: TRUNCATED_JPEG,
+            },
+            payloads={"old_image": TRUNCATED_JPEG},
+            content_types={"image": "image/jpeg", "old_image": "image/jpeg"},
+        )
+        message = self.build("appmsg_refermsg_image_cdn.json", client)
+        assert message is not None
+        reply = message.message[0]
+        self.assertIsInstance(reply, Reply)
+        images = [item for item in reply.chain if isinstance(item, Image)]
+        self.assertEqual(len(images), 1)
+        _assert_full_decode(Path(images[0].path).read_bytes())
+        self.assertEqual(message.quoted_media_state, "fetched")
+
+    def test_quoted_image_falls_back_to_current_message_identity(self) -> None:
+        raw = {
+            "id": 10,
+            "new_id": 20,
+            "type": 49,
+            "content": {
+                "value": (
+                    "wxid_sender:\n<msg><appmsg><title>引用</title><type>57</type>"
+                    "<refermsg><type>3</type>"
+                    "<content>&lt;img cdnbigimgurl=\"quoted-file-id\" "
+                    "aeskey=\"0123456789abcdef0123456789abcdef\" length=\"4096\"/&gt;"
+                    "</content></refermsg></appmsg></msg>"
+                )
+            },
+            "sender": {"value": "wxid_sender"},
+            "receiver": {"value": "wxid_bot"},
+        }
+        inbound = parse_inbound(raw)
+        assert inbound is not None
+        parsed = parse_rich_inbound(inbound, self_id="astrbot", self_wxid="wxid_bot")
+        assert parsed.quote is not None
+        spec = parsed.quote.media[0]
+        self.assertEqual(spec.message_id, 0)
+        self.assertEqual(spec.new_id, 0)
+        self.assertEqual(spec.sender, "")
+
+        client = FakeClient(cdn_fail=True, payloads={"old_image": PNG})
+        message = asyncio.run(
+            build_rich_message(
+                inbound,
+                self_id="astrbot",
+                self_wxid="wxid_bot",
+                media=self.service(client),
+            )
+        )
+        assert message is not None
+        old_calls = [call for call in client.calls if call[0] == "old_image"]
+        self.assertEqual(len(old_calls), 1)
+        self.assertEqual(old_calls[0][1], (10, 20, "wxid_sender", 4096))
+        self.assertEqual(message.quoted_media_state, "fetched")
+
+    def test_quoted_image_failure_keeps_quote_and_marks_failed(self) -> None:
+        with unittest.mock.patch(
+            "plugins.wechat_golem.golem_inbound_media.logger.warning"
+        ) as warn:
+            message = self.build("appmsg_refermsg_image.json", FakeClient(fail=True))
+        assert message is not None
+        self.assertEqual(message.message_str, "史官 记录 风景 自拍")
+        reply = message.message[0]
+        self.assertIsInstance(reply, Reply)
+        self.assertFalse(any(isinstance(item, Image) for item in reply.chain))
+        self.assertEqual(reply.chain[0].text, "[图片]")
+        self.assertEqual(message.quoted_media_kind, "image")
+        self.assertEqual(message.quoted_media_state, "failed")
+        self.assertTrue(warn.called)
+
+    def test_quoted_image_download_disabled_is_skipped(self) -> None:
+        message = self.build(
+            "appmsg_refermsg_image.json",
+            FakeClient(),
+            download_images=False,
+        )
+        assert message is not None
+        reply = message.message[0]
+        self.assertIsInstance(reply, Reply)
+        self.assertFalse(any(isinstance(item, Image) for item in reply.chain))
+        self.assertEqual(message.quoted_media_kind, "image")
+        self.assertEqual(message.quoted_media_state, "skipped")
+
+    def test_quoted_text_reports_kind_without_media(self) -> None:
+        message = self.build("appmsg_refermsg.json", FakeClient())
+        assert message is not None
+        self.assertEqual(message.quoted_media_kind, "text")
+        self.assertEqual(message.quoted_media_state, "none")
+        reply = message.message[0]
+        self.assertIsInstance(reply, Reply)
+        self.assertFalse(any(isinstance(item, Image) for item in reply.chain))
+
+    def test_quoted_voice_and_file_expose_media_specs(self) -> None:
+        cases = {
+            "34": (
+                '<voicemsg length="1200" voicelength="2500" voiceformat="4"/>',
+                "voice",
+                "voice",
+            ),
+            "49": (
+                "<appmsg><title>report.pdf</title><type>6</type>"
+                "<appattach><filename>report.pdf</filename><fileext>pdf</fileext>"
+                "<cdnattachurl>cdn-file-id-placeholder</cdnattachurl>"
+                "<aeskey>plain-test-aeskey-placeholder</aeskey>"
+                "<totallen>2048</totallen></appattach></appmsg>",
+                "file",
+                "file",
+            ),
+        }
+        for quoted_type, (body, expected_kind, expected_spec_kind) in cases.items():
+            with self.subTest(quoted_type=quoted_type):
+                escaped = (
+                    body.replace("&", "&amp;")
+                    .replace("<", "&lt;")
+                    .replace(">", "&gt;")
+                )
+                raw = {
+                    "id": 10,
+                    "new_id": 20,
+                    "type": 49,
+                    "content": {
+                        "value": (
+                            "wxid_sender:\n<msg><appmsg><title>引用</title><type>57</type>"
+                            f"<refermsg><type>{quoted_type}</type><svrid>777</svrid>"
+                            "<chatusr>wxid_other</chatusr><displayname>甲</displayname>"
+                            f"<content>{escaped}</content></refermsg>"
+                            "</appmsg></msg>"
+                        )
+                    },
+                    "sender": {"value": "wxid_sender"},
+                    "receiver": {"value": "wxid_bot"},
+                }
+                inbound = parse_inbound(raw)
+                assert inbound is not None
+                parsed = parse_rich_inbound(inbound, self_id="astrbot", self_wxid="wxid_bot")
+                assert parsed.quote is not None
+                self.assertEqual(parsed.quote.media_kind, expected_kind)
+                self.assertEqual(len(parsed.quote.media), 1)
+                self.assertEqual(parsed.quote.media[0].kind, expected_spec_kind)
+
+
+class QuotedForwardLookupTests(MediaTestCase):
+    """引用转发聊天记录：引用副本为空时按 id 回查 memory_person 原文。"""
+
+    FULL_FORWARD_TEXT = (
+        "[聊天记录] 群聊的聊天记录\n"
+        "- [甲 19:55] 你好\n"
+        "- [乙 19:56] [图片]"
+    )
+
+    def quoted_forward_raw(
+        self,
+        *,
+        svrid: str | None = "555",
+        newid: str | None = "666",
+        new_id: str | None = None,
+        inner: str | None = None,
+        outer_title: str = "这啥",
+    ) -> dict:
+        body = inner or (
+            "<msg><appmsg><title>群聊的聊天记录</title><type>19</type>"
+            "<recorditem></recorditem></appmsg></msg>"
+        )
+        escaped = (
+            body.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+        )
+        refer = "<refermsg><type>49</type>"
+        if svrid is not None:
+            refer += f"<svrid>{svrid}</svrid>"
+        if newid is not None:
+            refer += f"<newid>{newid}</newid>"
+        if new_id is not None:
+            refer += f"<new_id>{new_id}</new_id>"
+        refer += (
+            "<displayname>甲</displayname><chatusr>wxid_sender</chatusr>"
+            f"<content>{escaped}</content></refermsg>"
+        )
+        return {
+            "id": 70,
+            "new_id": 71,
+            "type": 49,
+            "room_id": "123@chatroom",
+            "room_name": "测试群",
+            "content": {
+                "value": (
+                    "wxid_sender:\n<msg><appmsg>"
+                    f"<title>{outer_title}</title><type>57</type>"
+                    f"{refer}</appmsg></msg>"
+                )
+            },
+            "sender": {"value": "wxid_sender"},
+            "receiver": {"value": "wxid_bot"},
+        }
+
+    def build_raw(self, raw: dict, **kwargs):
+        inbound = parse_inbound(raw)
+        assert inbound is not None
+        return asyncio.run(
+            build_rich_message(
+                inbound,
+                self_id="astrbot",
+                self_wxid="wxid_bot",
+                media=self.service(FakeClient()),
+                **kwargs,
+            )
+        )
+
+    def test_quoted_forward_empty_recorditem_looks_up_original(self) -> None:
+        # 线上实测 refermsg.svrid == 原转发的 newid == memory_person 的 message_id
+        with unittest.mock.patch(
+            "plugins.wechat_golem.golem_inbound_media.lookup_message_record",
+            return_value={
+                "message_id": "555",
+                "text": self.FULL_FORWARD_TEXT,
+            },
+        ) as lookup:
+            message = self.build_raw(self.quoted_forward_raw())
+
+        lookup.assert_called_once_with(
+            ("555", "666"),
+            "astrbot:GroupMessage:123@chatroom",
+        )
+        assert message is not None
+        reply = message.message[0]
+        self.assertIsInstance(reply, Reply)
+        self.assertEqual(reply.message_str, self.FULL_FORWARD_TEXT)
+        self.assertEqual(message.quoted_text, self.FULL_FORWARD_TEXT)
+        self.assertEqual(message.ref_msg["text"], self.FULL_FORWARD_TEXT)
+        self.assertEqual(message.message_str, "这啥")
+        self.assertIn("- [甲 19:55] 你好", reply.message_str)
+
+    def test_quoted_forward_lookup_accepts_new_id_candidate(self) -> None:
+        raw = self.quoted_forward_raw(svrid=None, newid=None, new_id="777")
+        inbound = parse_inbound(raw)
+        assert inbound is not None
+        parsed = parse_rich_inbound(
+            inbound,
+            self_id="astrbot",
+            self_wxid="wxid_bot",
+        )
+        assert parsed.quote is not None
+        self.assertTrue(parsed.quote.forward_placeholder)
+        self.assertEqual(parsed.quote.lookup_message_ids, ("777",))
+        self.assertEqual(parsed.quote.message_id, "777")
+
+        with unittest.mock.patch(
+            "plugins.wechat_golem.golem_inbound_media.lookup_message_record",
+            return_value={"message_id": "777", "text": self.FULL_FORWARD_TEXT},
+        ) as lookup:
+            message = self.build_raw(raw)
+        lookup.assert_called_once_with(
+            ("777",),
+            "astrbot:GroupMessage:123@chatroom",
+        )
+        assert message is not None
+        self.assertEqual(message.quoted_text, self.FULL_FORWARD_TEXT)
+
+    def test_quoted_forward_lookup_miss_keeps_placeholder(self) -> None:
+        with unittest.mock.patch(
+            "plugins.wechat_golem.golem_inbound_media.lookup_message_record",
+            return_value=None,
+        ) as lookup:
+            message = self.build_raw(self.quoted_forward_raw())
+        lookup.assert_called_once()
+        assert message is not None
+        reply = message.message[0]
+        self.assertIsInstance(reply, Reply)
+        self.assertEqual(reply.message_str, "[聊天记录] 群聊的聊天记录")
+        self.assertEqual(message.quoted_text, "[聊天记录] 群聊的聊天记录")
+
+    def test_quoted_forward_lookup_error_degrades_to_placeholder(self) -> None:
+        with unittest.mock.patch(
+            "plugins.wechat_golem.golem_inbound_media.lookup_message_record",
+            side_effect=OSError("disk gone"),
+        ):
+            message = self.build_raw(self.quoted_forward_raw())
+        assert message is not None
+        self.assertEqual(message.quoted_text, "[聊天记录] 群聊的聊天记录")
+
+    def test_quoted_forward_render_switch_off_skips_lookup(self) -> None:
+        with unittest.mock.patch(
+            "plugins.wechat_golem.golem_inbound_media.lookup_message_record",
+        ) as lookup:
+            message = self.build_raw(
+                self.quoted_forward_raw(),
+                forward_record_render=False,
+            )
+        lookup.assert_not_called()
+        assert message is not None
+        self.assertEqual(message.quoted_text, "[聊天记录] 群聊的聊天记录")
+
+    def test_quoted_forward_with_embedded_items_skips_lookup(self) -> None:
+        inner = (
+            "<msg><appmsg><title>群聊的聊天记录</title><type>19</type>"
+            "<recorditem><recordinfo><title>群聊的聊天记录</title>"
+            '<datalist count="1"><dataitem datatype="1">'
+            "<datadesc>完整条目</datadesc><sourcename>甲</sourcename>"
+            "<sourcetime>2026-11-23 19:55:31</sourcetime>"
+            "</dataitem></datalist></recordinfo></recorditem>"
+            "</appmsg></msg>"
+        )
+        with unittest.mock.patch(
+            "plugins.wechat_golem.golem_inbound_media.lookup_message_record",
+        ) as lookup:
+            message = self.build_raw(self.quoted_forward_raw(inner=inner))
+        lookup.assert_not_called()
+        assert message is not None
+        self.assertIn("- [甲 19:55] 完整条目", message.quoted_text)
+
+    def test_normal_text_quote_skips_lookup(self) -> None:
+        with unittest.mock.patch(
+            "plugins.wechat_golem.golem_inbound_media.lookup_message_record",
+        ) as lookup:
+            message = self.build("appmsg_refermsg.json", FakeClient())
+        lookup.assert_not_called()
+        assert message is not None
+        self.assertEqual(message.quoted_text, "原话内容")
+
+    def test_quoted_image_is_not_affected_by_forward_lookup(self) -> None:
+        client = FakeClient(payloads={"emoji": PNG})
+        with unittest.mock.patch(
+            "plugins.wechat_golem.golem_inbound_media.lookup_message_record",
+        ) as lookup:
+            message = self.build("appmsg_refermsg_image.json", client)
+        lookup.assert_not_called()
+        assert message is not None
+        self.assertEqual(message.quoted_media_kind, "image")
+        self.assertEqual(message.quoted_media_state, "fetched")
+        reply = message.message[0]
+        self.assertIsInstance(reply, Reply)
+        images = [item for item in reply.chain if isinstance(item, Image)]
+        self.assertEqual(len(images), 1)
+        self.assertEqual(Path(images[0].path).read_bytes(), PNG)
 
 
 class MentionTests(MediaTestCase):
@@ -835,6 +1559,17 @@ class AdapterInboundTests(MediaTestCase):
             isinstance(item, Image) for item in event.get_messages()
         ))
         self.assertEqual(client.calls, [])
+
+    def test_forward_record_switch_reaches_media_layer(self) -> None:
+        adapter, queue = self.make_adapter(
+            self.service(FakeClient()),
+            forward_record_render=False,
+        )
+        asyncio.run(
+            adapter._handle_inbound(load_fixture("appmsg_forward_record.json"))
+        )
+        event = queue.get_nowait()
+        self.assertEqual(event.get_message_str(), "[聊天记录] 群聊的聊天记录")
 
     def test_file_upload_notice_and_real_file_yield_one_file_event(self) -> None:
         client = FakeClient(payloads={"file": b"SMOKE"})

@@ -16,11 +16,10 @@ from urllib.parse import urlparse
 
 os.environ.setdefault("ASTRBOT_ROOT", tempfile.mkdtemp(prefix="astrbot-golem-test-"))
 
-PLUGIN_ROOT = Path(__file__).resolve().parents[1]
-REPO_ROOT = PLUGIN_ROOT.parents[1]
-for path in (str(PLUGIN_ROOT), str(REPO_ROOT)):
-    if path not in sys.path:
-        sys.path.insert(0, path)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _bootstrap import PLUGIN_ROOT, ensure_plugin_importable  # noqa: E402
+
+ensure_plugin_importable()
 
 import aiohttp  # noqa: E402
 
@@ -41,6 +40,10 @@ from plugins.wechat_golem.golem_adapter import GolemPlatformAdapter  # noqa: E40
 from plugins.wechat_golem.golem_client import (  # noqa: E402
     GolemClient,
     GolemOutcomeUnknownError,
+)
+from plugins.wechat_golem.golem_members import (  # noqa: E402
+    GolemGroupProfile,
+    GolemMember,
 )
 from plugins.wechat_golem.golem_outbound_media import (  # noqa: E402
     IMAGE_MAX_BYTES,
@@ -601,6 +604,94 @@ class AdapterWiringTests(unittest.TestCase):
         self.assertEqual(
             session.paths(),
             ["/api/message/text", "/api/message/image"],
+        )
+
+    def test_group_at_without_name_is_filled_from_member_catalog(self) -> None:
+        session = FakeSession()
+        adapter = GolemPlatformAdapter(
+            {"id": "test_adapter", "base_url": "http://127.0.0.1:1", "token": ""},
+            {},
+            asyncio.Queue(),
+        )
+        adapter.client = make_client(session)
+
+        class _Directory:
+            def cached_profile(self, room_id):
+                return GolemGroupProfile(
+                    room_id=room_id,
+                    members={"wxid_a": "群名片甲"},
+                    member_details={
+                        "wxid_a": GolemMember(
+                            "wxid_a",
+                            nickname="甲昵称",
+                            display_name="群名片甲",
+                        )
+                    },
+                )
+
+            def stats(self) -> dict:
+                return {}
+
+        adapter.directory = _Directory()
+        message_session = MessageSession(
+            platform_name="test_adapter",
+            message_type=MessageType.GROUP_MESSAGE,
+            session_id="123@chatroom",
+        )
+
+        run(
+            adapter.send_by_session(
+                message_session,
+                _chain([At(qq="wxid_a"), Plain("你好")]),
+            )
+        )
+
+        self.assertEqual(
+            session.calls[0]["kwargs"]["json"],
+            {
+                "content": "@群名片甲 你好",
+                "receiver": "123@chatroom",
+                "remind": "wxid_a",
+            },
+        )
+
+    def test_group_at_without_name_and_unknown_member_keeps_remind_only(self) -> None:
+        session = FakeSession()
+        adapter = GolemPlatformAdapter(
+            {"id": "test_adapter", "base_url": "http://127.0.0.1:1", "token": ""},
+            {},
+            asyncio.Queue(),
+        )
+        adapter.client = make_client(session)
+
+        class _Directory:
+            def cached_profile(self, room_id):
+                return GolemGroupProfile(room_id=room_id)
+
+            def stats(self) -> dict:
+                return {}
+
+        adapter.directory = _Directory()
+        message_session = MessageSession(
+            platform_name="test_adapter",
+            message_type=MessageType.GROUP_MESSAGE,
+            session_id="123@chatroom",
+        )
+
+        run(
+            adapter.send_by_session(
+                message_session,
+                _chain([At(qq="wxid_x"), Plain("你好")]),
+            )
+        )
+
+        self.assertEqual(
+            session.calls[0]["kwargs"]["json"],
+            {
+                "content": "你好",
+                "receiver": "123@chatroom",
+                "remind": "wxid_x",
+            },
         )
 
 

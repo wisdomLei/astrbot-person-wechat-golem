@@ -191,7 +191,7 @@ def _fallback_message_id(raw: Mapping[str, Any]) -> str:
     return "raw:" + hashlib.sha256(encoded).hexdigest()[:16]
 
 
-def member_name(info: Any) -> str:
+def _member_name(info: Any) -> str:
     """成员列表里的显示名：字符串直接用，对象优先群名片再昵称。"""
     if isinstance(info, str):
         return info.strip()
@@ -203,10 +203,26 @@ def member_name(info: Any) -> str:
     return ""
 
 
+def _catalog_names(info: Any) -> tuple[str, str]:
+    """成员目录对象的 (群名片, 昵称)；兼容 dataclass 和 mapping。"""
+    if info is None:
+        return "", ""
+    if isinstance(info, Mapping):
+        return (
+            unwrap_string(info.get("display_name")),
+            unwrap_string(info.get("nickname")),
+        )
+    return (
+        unwrap_string(getattr(info, "display_name", "")),
+        unwrap_string(getattr(info, "nickname", "")),
+    )
+
+
 def parse_inbound(
     raw: Mapping[str, Any],
     *,
     members: Mapping[str, Any] | None = None,
+    member_catalog: Mapping[str, Any] | None = None,
 ) -> GolemInbound | None:
     """把 Golem 的原始消息 dict 归一化成 GolemInbound。
 
@@ -214,6 +230,11 @@ def parse_inbound(
     的群成员表，用于把非 wxid 形态的正文前缀（zhangsan、example_user 等）解析
     成 sender。没有成员表或没命中时保持旧行为：前缀只当显示名，
     sender_id 留空。
+
+    ``member_catalog`` 是 ``username -> GolemMember``（或含 ``display_name`` /
+    ``nickname`` 字段的映射）的成员目录。群聊已知发送者 ID 时，群名片
+    （``display_name``）优先于 Core 给的原始昵称；没有群名片或目录未就绪时
+    保持原来的名字。私聊不受成员目录影响。
     """
     if not isinstance(raw, Mapping):
         return None
@@ -270,13 +291,13 @@ def parse_inbound(
         elif sender_id and candidate == sender_id:
             content = prefix_rest
             if member_info is not None and not sender_name:
-                sender_name = member_name(member_info)
+                sender_name = _member_name(member_info)
         elif candidate.lower().startswith("wxid_"):
             content = prefix_rest
             if not sender_id:
                 sender_id = candidate
             if member_info is not None and not sender_name:
-                sender_name = member_name(member_info)
+                sender_name = _member_name(member_info)
         elif member_info is not None:
             # 非 wxid 的成员 username 只有和成员列表精确匹配时才当身份；
             # 不能把任意 "xxx:" 前缀都当发送人。
@@ -284,7 +305,7 @@ def parse_inbound(
             if not sender_id:
                 sender_id = candidate
             if not sender_name:
-                sender_name = member_name(member_info) or candidate
+                sender_name = _member_name(member_info) or candidate
         elif looks_like_bridge_account(candidate):
             # 桥接账号只能当显示名，不能当身份（避免误授权）。
             content = prefix_rest
@@ -296,6 +317,14 @@ def parse_inbound(
             content = prefix_rest
             if not sender_name:
                 sender_name = candidate
+
+    if room_id and sender_id and member_catalog:
+        display_name, nickname = _catalog_names(member_catalog.get(sender_id))
+        if display_name:
+            # 群聊显示名优先群名片：Core 的 sender_name 只是原始昵称。
+            sender_name = display_name
+        elif not sender_name and nickname:
+            sender_name = nickname
 
     new_id = unwrap_string(raw.get("new_id")) or unwrap_string(raw.get("newId"))
     core_id = unwrap_string(raw.get("id"))

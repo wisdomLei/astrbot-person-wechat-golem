@@ -1,0 +1,17 @@
+{
+  "sender": {
+    "value": "wxid_sender"
+  },
+  "receiver": {
+    "value": "wxid_bot"
+  },
+  "room_id": "123@chatroom",
+  "room_name": "测试群",
+  "create_time": 1700000001,
+  "id": 1009,
+  "new_id": 2009,
+  "type": 49,
+  "content": {
+    "value": "wxid_sender:\n<?xml version=\"1.0\"?>\n<msg>\n\t<appmsg>\n\t\t<title>史官 记录 夜景</title>\n\t\t<type>57</type>\n\t\t<refermsg>\n\t\t\t<type>3</type>\n\t\t\t<svrid>5555555555555555555</svrid>\n\t\t\t<newid>6666666666666666666</newid>\n\t\t\t<fromusr>123@chatroom</fromusr>\n\t\t\t<chatusr>wxid_other</chatusr>\n\t\t\t<displayname>李四</displayname>\n\t\t\t<content>&lt;msg&gt;&lt;img aeskey=\"0f1e2d3c4b5a69788796a5b4c3d2e1f0\" cdnthumbaeskey=\"ffeeddccbbaa99887766554433221100\" cdnbigimgurl=\"305f020100044b30490201000204aa9acd7e\" cdnmidimgurl=\"305f020100044b30490201000204aa9acd7e\" cdnthumburl=\"305f020100044b30490201000204aa9acd7f\" length=\"233341\" cdnthumblength=\"4096\"&gt;&lt;/img&gt;&lt;/msg&gt;</content>\n\t\t</refermsg>\n\t\t<appattach />\n\t</appmsg>\n</msg>\n"
+  }
+}

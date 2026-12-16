@@ -60,6 +60,34 @@
     "hint": "收到语音时调用 Core 的语音转写接口，把文字追加到消息链；失败仍保留 [语音] 占位。宿主也配置了 STT 时建议只开一边。",
     "default": true
   },
+  "forward_record_render": {
+    "type": "bool",
+    "description": "展开合并转发的聊天记录",
+    "hint": "开启后把 appmsg type=19 的 recorditem 渲染成逐行文本（发送者/时间/正文）附加到消息链；关闭时只保留 [聊天记录] 标题。",
+    "default": true
+  },
+  "forward_record_max_items": {
+    "type": "int",
+    "description": "合并转发最多展开条数",
+    "hint": "超过该条数的聊天记录只显示前 N 条并标注省略数量；单条正文字符也会截断。",
+    "default": 50,
+    "slider": {
+      "min": 1,
+      "max": 200,
+      "step": 1
+    }
+  },
+  "forward_record_max_images": {
+    "type": "int",
+    "description": "合并转发最多下载图片数",
+    "hint": "按记录顺序最多下载几张图片并附给模型；超出的图片和下载失败只保留 [图片] 占位。0 表示关闭。",
+    "default": 6,
+    "slider": {
+      "min": 0,
+      "max": 20,
+      "step": 1
+    }
+  },
   "media_cache_mb": {
     "type": "int",
     "description": "入站媒体缓存上限（MB）",

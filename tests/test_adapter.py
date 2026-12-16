@@ -13,11 +13,10 @@ from pathlib import Path
 
 os.environ.setdefault("ASTRBOT_ROOT", tempfile.mkdtemp(prefix="astrbot-golem-test-"))
 
-PLUGIN_ROOT = Path(__file__).resolve().parents[1]
-REPO_ROOT = PLUGIN_ROOT.parents[1]
-for path in (str(PLUGIN_ROOT), str(REPO_ROOT)):
-    if path not in sys.path:
-        sys.path.insert(0, path)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _bootstrap import PLUGIN_ROOT, ensure_plugin_importable  # noqa: E402
+
+ensure_plugin_importable()
 
 from astrbot.api.event import MessageChain  # noqa: E402
 from astrbot.api.message_components import Poke  # noqa: E402
@@ -35,7 +34,10 @@ from plugins.wechat_golem.golem_adapter import (  # noqa: E402
     GolemPlatformAdapter,
 )
 from plugins.wechat_golem.golem_event import GolemMessageEvent  # noqa: E402
-from plugins.wechat_golem.golem_members import GolemGroupProfile  # noqa: E402
+from plugins.wechat_golem.golem_members import (  # noqa: E402
+    GolemGroupProfile,
+    GolemMember,
+)
 
 
 def make_adapter() -> tuple[GolemPlatformAdapter, asyncio.Queue]:
@@ -170,12 +172,12 @@ class OwnMessageFilterTests(unittest.TestCase):
                 "receiver": {"value": "wxid_bot"},
                 "type": 1,
             },
-            group_name="𝑴𝒀𝑹𝑹𝑳🐟得闲饮茶",
+            group_name="测试群甲",
         )
         event = queue.get_nowait()
         self.assertEqual(
             event.message_obj.group.group_name,
-            "𝑴𝒀𝑹𝑹𝑳🐟得闲饮茶",
+            "测试群甲",
         )
 
     def test_non_text_is_dropped(self) -> None:
@@ -191,6 +193,110 @@ class OwnMessageFilterTests(unittest.TestCase):
             }
         )
         self.assertTrue(queue.empty())
+
+
+    def test_group_message_with_member_catalog_uses_display_name(self) -> None:
+        adapter, queue = make_adapter()
+        adapter._handle_raw(
+            {
+                "id": 31,
+                "new_id": 32,
+                "content": {"value": "你好"},
+                "sender": {"value": "wxid_a"},
+                "sender_name": {"value": "原始昵称"},
+                "receiver": {"value": "123@chatroom"},
+                "room_id": "123@chatroom",
+                "type": 1,
+            },
+            member_catalog={
+                "wxid_a": GolemMember(
+                    "wxid_a",
+                    nickname="原始昵称",
+                    display_name="群名片甲",
+                )
+            },
+        )
+        event = queue.get_nowait()
+        self.assertEqual(event.get_sender_id(), "wxid_a")
+        self.assertEqual(event.get_sender_name(), "群名片甲")
+
+
+class _StreamDirectory:
+    def __init__(self) -> None:
+        self.profile = GolemGroupProfile(room_id="123@chatroom", name="测试群")
+        self.refresh_pending = True
+        self.gate = asyncio.Event()
+        self.profile_calls = 0
+
+    def cached_profile(self, room_id):
+        return self.profile
+
+    def needs_refresh(self, room_id):
+        return self.refresh_pending
+
+    async def group_profile(self, room_id, *, fallback_name="", refresh=False):
+        self.profile_calls += 1
+        await self.gate.wait()
+        self.profile = GolemGroupProfile(
+            room_id=room_id,
+            name="测试群",
+            members={"wxid_a": "群名片甲"},
+            member_details={
+                "wxid_a": GolemMember(
+                    "wxid_a",
+                    nickname="原始昵称",
+                    display_name="群名片甲",
+                )
+            },
+        )
+        self.refresh_pending = False
+        return self.profile
+
+    def stats(self) -> dict:
+        return {"rooms": 1}
+
+
+class StreamGroupContextTests(unittest.TestCase):
+    def test_first_message_uses_raw_name_then_display_name_after_prewarm(self) -> None:
+        adapter, queue = make_adapter()
+        directory = _StreamDirectory()
+        adapter.directory = directory
+
+        def raw(new_id: int) -> dict:
+            return {
+                "id": new_id,
+                "new_id": new_id,
+                "content": {"value": "你好"},
+                "sender": {"value": "wxid_a"},
+                "sender_name": {"value": "原始昵称"},
+                "receiver": {"value": "123@chatroom"},
+                "room_id": "123@chatroom",
+                "type": 1,
+            }
+
+        async def run() -> None:
+            # 首次消息不等后台预热，先用 Core 的原始名字。
+            await adapter._handle_stream_raw(raw(41))
+            first = queue.get_nowait()
+            self.assertEqual(first.get_sender_name(), "原始昵称")
+            # 首条消息处理完时后台预热任务甚至还没开始跑（完全不阻塞投递）。
+            self.assertEqual(directory.profile_calls, 0)
+            await asyncio.sleep(0)
+            self.assertEqual(directory.profile_calls, 1)
+
+            directory.gate.set()
+            tasks = list(adapter._profile_tasks.values())
+            if tasks:
+                await asyncio.gather(*tasks)
+            await asyncio.sleep(0)
+
+            await adapter._handle_stream_raw(raw(42))
+            second = queue.get_nowait()
+            self.assertEqual(second.get_sender_id(), "wxid_a")
+            self.assertEqual(second.get_sender_name(), "群名片甲")
+            self.assertEqual(second.message_obj.group.group_name, "测试群")
+
+        asyncio.run(run())
 
 
 class InboundRecallTests(unittest.TestCase):
@@ -245,55 +351,6 @@ class InboundRecallTests(unittest.TestCase):
         self.assertEqual(event.get_message_type(), MessageType.FRIEND_MESSAGE)
         self.assertEqual(event.get_session_id(), "wxid_friend")
         self.assertEqual(event.get_recall_notice()["target_message_id"], "1234")
-
-    def test_group_recall_operator_comes_from_content_prefix(self) -> None:
-        # 线上形状：sender 是房间号，撤回人在正文前缀里。
-        adapter, queue = make_adapter()
-        adapter._handle_raw(
-            {
-                "id": 7,
-                "new_id": 8,
-                "type": 10002,
-                "sender": {"value": "456@chatroom"},
-                "receiver": {"value": "wxid_bot"},
-                "content": {
-                    "value": "wxid_sender:\n"
-                    '<sysmsg type="revokemsg"><revokemsg>'
-                    "<newmsgid>456000000000000001</newmsgid>"
-                    '<replacemsg><![CDATA["张三" 撤回了一条消息]]></replacemsg>'
-                    "</revokemsg></sysmsg>"
-                },
-            }
-        )
-        event = queue.get_nowait()
-        self.assertEqual(event.get_sender_id(), "wxid_sender")
-        self.assertEqual(event.get_session_id(), "456@chatroom")
-        marker = event.message_obj.raw_message["golem_event"]
-        self.assertEqual(marker["operator_id"], "wxid_sender")
-        self.assertEqual(marker["target_message_id"], "456000000000000001")
-
-    def test_group_recall_alias_uses_members_table(self) -> None:
-        adapter, queue = make_adapter()
-        adapter._handle_raw(
-            {
-                "id": 9,
-                "new_id": 10,
-                "type": 10002,
-                "sender": {"value": "123@chatroom"},
-                "receiver": {"value": "wxid_bot"},
-                "content": {
-                    "value": "张三:\n"
-                    '<sysmsg type="revokemsg"><revokemsg>'
-                    "<newmsgid>42</newmsgid>"
-                    "<replacemsg><![CDATA[撤回了一条消息]]></replacemsg>"
-                    "</revokemsg></sysmsg>"
-                },
-            },
-            members={"wxid_owner": "张三"},
-        )
-        event = queue.get_nowait()
-        self.assertEqual(event.get_sender_id(), "wxid_owner")
-        self.assertEqual(event.get_session_id(), "123@chatroom")
 
     def test_revoke_without_target_id_is_dropped(self) -> None:
         adapter, queue = make_adapter()
@@ -482,6 +539,19 @@ class PlatformConfigTests(unittest.TestCase):
             self.assertTrue(WECHAT_GOLEM_DEFAULT_CONFIG[key])
         self.assertEqual(WECHAT_GOLEM_CONFIG_METADATA["media_cache_mb"]["default"], 200)
         self.assertEqual(WECHAT_GOLEM_DEFAULT_CONFIG["media_cache_mb"], 200)
+
+    def test_forward_record_defaults_on_with_item_limit(self) -> None:
+        self.assertTrue(
+            WECHAT_GOLEM_CONFIG_METADATA["forward_record_render"]["default"]
+        )
+        self.assertTrue(WECHAT_GOLEM_DEFAULT_CONFIG["forward_record_render"])
+        self.assertEqual(
+            WECHAT_GOLEM_CONFIG_METADATA["forward_record_max_items"]["default"],
+            50,
+        )
+        self.assertEqual(
+            WECHAT_GOLEM_DEFAULT_CONFIG["forward_record_max_items"], 50
+        )
 
     def test_conf_schema_parses_with_astrbot(self) -> None:
         schema_path = PLUGIN_ROOT / "_conf_schema.json"

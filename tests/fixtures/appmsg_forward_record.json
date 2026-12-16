@@ -1,0 +1,17 @@
+{
+  "sender": {
+    "value": "wxid_sender"
+  },
+  "receiver": {
+    "value": "wxid_bot"
+  },
+  "room_id": "123@chatroom",
+  "room_name": "测试群",
+  "create_time": 1700000000,
+  "id": 1019,
+  "new_id": 2019,
+  "type": 49,
+  "content": {
+    "value": "wxid_sender:\n<msg><appmsg><title>群聊的聊天记录</title><des>预览</des><type>19</type><recorditem><recordinfo><title>群聊的聊天记录</title><desc>预览</desc><datalist count=\"3\"><dataitem datatype=\"1\"><datadesc>你好</datadesc><sourcename>甲</sourcename><sourcetime>2026-11-23 19:55:31</sourcetime></dataitem><dataitem datatype=\"2\"><datadesc>[图片]</datadesc><sourcename>乙</sourcename><sourcetime>2026-11-23 19:56:02</sourcetime></dataitem><dataitem datatype=\"5\"><datatitle>一篇文章</datatitle><sourcename>乙</sourcename><sourcetime>2026-11-23 19:57:00</sourcetime></dataitem></datalist></recordinfo></recorditem></appmsg></msg>"
+  }
+}
