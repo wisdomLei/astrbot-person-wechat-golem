@@ -628,3 +628,8 @@ python tools/check_no_leaks.py --all
 - 不要把 Core 的 `data/`（含 `session.json`、`device.json`）提交到任何仓库。
 - 联调时只给已登录账号自己发消息，避免打扰真实联系人和群。
 - 撤回和拍一拍都是“真动作”：不要在测试里对真实会话调用。
+
+## 许可证
+
+本项目采用 [GNU Affero General Public License v3.0](LICENSE)（AGPL-3.0）开源，与 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 宿主及同系列 strbot-person-memory 插件一致。
+
