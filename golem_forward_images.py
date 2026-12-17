@@ -2,28 +2,20 @@
 
 线上实测（0.4.1 之后的排查）：群里先「合并转发」再「引用它 @bot」时，
 ``refermsg`` 里嵌的 type=19 副本是精简版（``<datalist count="0"/>``），
-既没有条目文本，也没有任何 ``cdn*`` 字段；``message_archive`` / 旧
-``memory_person`` 的消息副本只保存渲染后的文本，Golem Core 也没有
-「按消息 id 取原消息 XML」的接口。因此引用场景里图片无处可查。
+既没有条目文本，也没有任何 ``cdn*`` 字段；Golem Core 也没有「按消息 id 取
+原消息 XML」的接口。因此引用场景里需要适配器自己保留一份小的转发索引。
 
-本模块在转发入站时把两类数据写进插件自己的有界缓存：
+本模块在转发入站时把两类数据写进适配器自己的有界缓存：
 
-* 渲染后的逐行文本（与消息归档副本等价，供引用文本回查）；
+* 渲染后的逐行文本（供引用文本回查）；
 * 每个图片条目的 CDN 下载标识（``cdndataurl/cdndatakey`` 等），
   以及下载成功后落盘的本地路径。
 
-索引按 ``scope`` 分文件。优先位置取决于是否安装了 ``message_archive``：
-
-* 已安装 ``message_archive``（其插件数据目录或配置的 ``data_dir`` 存在）时，
-  写入归档数据目录 ``<message_archive data_dir>/forward_records/<hex(scope)>.json``，
-  读取时回退 ``wechat_golem/forward_records`` 兼容旧数据；
-* 未安装时直接写入适配器自己的
-  ``<plugin_data>/wechat_golem/forward_records/<hex(scope)>.json``，不会替
-  没装的插件新建 ``plugin_data/message_archive/`` 目录。
-
-写入失败时才尝试回退写下一候选目录；读取/写入失败都不影响入站事件。文件是
-「读-改-写 + 原子替换」，每个 scope 有条目数、字节数和保留时长三重上限；
-只保存文本和下载标识，不保存原始 XML，也不依赖其它插件 import。
+索引永远写在 ``plugin_data/wechat_golem/forward_records/<hex(scope)>.json``，
+不探测、不读取其它插件目录，也不会替未安装的插件创建目录。写入/读取失败
+都不影响入站事件。文件是「读-改-写 + 原子替换」，每个 scope 有条目数、
+字节数和保留时长（默认 7 天）三重上限；只保存文本和下载标识，不保存原始
+XML，也不依赖其它插件 import。
 """
 
 from __future__ import annotations

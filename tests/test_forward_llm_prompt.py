@@ -235,14 +235,10 @@ class QuotedForwardResolveEdgeTests(_Base):
 
     def test_text_lookup_still_works_when_image_limit_is_zero(self) -> None:
         self.seed_forward()
-        with unittest.mock.patch(
-            "plugins.wechat_golem.golem_inbound_media.lookup_message_record",
-            return_value=None,
-        ):
-            message = self.build(
-                quoted_forward_raw(),
-                forward_record_max_images=0,
-            )
+        message = self.build(
+            quoted_forward_raw(),
+            forward_record_max_images=0,
+        )
         assert message is not None
         self.assertIn("- [甲 10:00] 你好", message.quoted_text)
         self.assertIn("- [乙 10:00] [图片]", message.quoted_text)
@@ -271,10 +267,10 @@ class ForwardPromptInjectionTests(_Base):
         self.assertIn("- [甲 10:00] 你好", req.prompt)
         self.assertIn("- [乙 10:00] [图片]", req.prompt)
         self.assertIn("@机器人", req.prompt)
-        # 再次调用或另一个 on_llm_request 钩子不得重复注入。
+        # 再次调用不得重复注入；撤回提示不在适配器里，旧钩子已移除。
         first_prompt = req.prompt
         asyncio.run(self.plugin.inject_quoted_forward(event, req))
-        asyncio.run(self.plugin.inject_recent_recalls(event, req))
+        self.assertFalse(hasattr(self.plugin, "inject_recent_recalls"))
         self.assertEqual(req.prompt, first_prompt)
         self.assertEqual(req.prompt.count("[聊天记录] 群聊的聊天记录"), 1)
         context = asyncio.run(req.assemble_context())
@@ -340,31 +336,6 @@ class ForwardPromptInjectionTests(_Base):
             )
         )
         self.assertEqual(req.prompt, "@机器人")
-
-    def test_recall_and_forward_injection_coexist(self) -> None:
-        from plugins.wechat_golem.golem_recall import default_recall_store
-
-        store = default_recall_store()
-        store.clear()
-        self.addCleanup(store.clear)
-        store.record(
-            SCOPE,
-            {
-                "kind": "recall",
-                "target_message_id": "55",
-                "text": "撤回了一条消息",
-                "operator_name": "甲",
-                "author_name": "甲",
-                "recalled_text": "撤回原文",
-            },
-            timestamp=1_800_000_000,
-        )
-        message = self.quote_message()
-        req = ProviderRequest(prompt="@机器人", system_prompt="BASE")
-        asyncio.run(self.plugin.inject_recent_recalls(FakeEvent(message), req))
-        self.assertIn("撤回原文", req.system_prompt)
-        self.assertIn("- [甲 10:00] 你好", req.prompt)
-
 
 if __name__ == "__main__":
     unittest.main()

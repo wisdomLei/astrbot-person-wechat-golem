@@ -209,8 +209,8 @@ def unified_msg_origin_for_recall(
     """撤回目标消息所在的 ``unified_msg_origin``。
 
     格式与 AstrBot ``MessageSession`` 一致：
-    ``platform_id:message_type:session_id``，用于定位 message_archive 归档
-    （及旧 memory_person 副本）的 ``<hex(scope)>`` 目录。算不出会话时返回空串。
+    ``platform_id:message_type:session_id``，用于按会话隔离撤回上下文与适配器
+    自身转发索引的 ``<hex(scope)>`` 目录。算不出会话时返回空串。
     """
     if notice is None or not platform_id:
         return ""
@@ -239,12 +239,13 @@ def build_recall_message(
 
     AstrBot 没有独立的“消息被撤回”事件类型，因此沿用 aiocqhttp 处理通知的
     惯例：消息链为空（不触发 LLM 回复），会话类型/会话 ID 保持正确，详细
-    信息放在 ``raw_message["golem_event"]``，插件可通过
-    ``GolemMessageEvent.get_recall_notice()`` 读取。
+    信息同时放在平台中立的 ``raw_message["archive_event"]``（供消息归档等
+    通用消费者读取）与适配器自身兼容字段 ``raw_message["golem_event"]``，
+    插件可通过 ``GolemMessageEvent.get_recall_notice()`` 读取。
 
-    ``origin`` 是 ``golem_recall.lookup_recalled_message`` 的返回值；命中时
-    把原消息正文、作者、类型、时间附在 ``golem_event`` 的 ``recalled_*``
-    字段上。未命中时这些字段为空，``recalled_source`` 为 ``miss``。
+    适配器不读取任何归档目录；``origin`` 仅为兼容旧调用保留，正常路径不传，
+    此时 ``golem_event`` 的 ``recalled_*`` 为空、``recalled_source`` 为
+    ``miss``。被撤回消息 ID 等字段放在 ``archive_event`` 里供上层消费者按需使用。
     """
     if notice is None:
         return None
@@ -289,11 +290,11 @@ def build_recall_message(
         for key in recalled:
             recalled[key] = _string(origin.get(key))
         recalled["recalled_source"] = (
-            _string(origin.get("recalled_source")) or "message_archive"
+            _string(origin.get("recalled_source")) or "origin"
         )
 
     raw = dict(notice.raw)
-    raw["golem_event"] = {
+    event_fields = {
         "kind": "recall",
         "target_message_id": notice.target_message_id,
         "text": notice.text,
@@ -304,8 +305,9 @@ def build_recall_message(
         "author_name": "" if notice.member_revoke else notice.sender_name,
         "room_id": notice.room_id,
         "member_revoke": notice.member_revoke,
-        **recalled,
     }
+    raw["archive_event"] = dict(event_fields)
+    raw["golem_event"] = {**event_fields, **recalled}
     abm.raw_message = raw
     return abm
 

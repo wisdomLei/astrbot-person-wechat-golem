@@ -1050,13 +1050,14 @@ class QuotedImageTests(MediaTestCase):
 
 
 class QuotedForwardLookupTests(MediaTestCase):
-    """引用转发聊天记录：引用副本为空时按 id 回查 memory_person 原文。"""
+    """引用转发聊天记录：引用副本为空时只回查适配器自己的转发索引。"""
 
     FULL_FORWARD_TEXT = (
         "[聊天记录] 群聊的聊天记录\n"
         "- [甲 19:55] 你好\n"
         "- [乙 19:56] [图片]"
     )
+    SCOPE = "astrbot:GroupMessage:123@chatroom"
 
     def quoted_forward_raw(
         self,
@@ -1117,21 +1118,19 @@ class QuotedForwardLookupTests(MediaTestCase):
             )
         )
 
-    def test_quoted_forward_empty_recorditem_looks_up_original(self) -> None:
-        # 线上实测 refermsg.svrid == 原转发的 newid == memory_person 的 message_id
-        with unittest.mock.patch(
-            "plugins.wechat_golem.golem_inbound_media.lookup_message_record",
-            return_value={
-                "message_id": "555",
-                "text": self.FULL_FORWARD_TEXT,
-            },
-        ) as lookup:
-            message = self.build_raw(self.quoted_forward_raw())
-
-        lookup.assert_called_once_with(
-            ("555", "666"),
-            "astrbot:GroupMessage:123@chatroom",
+    def seed_index(self, ids, text: str = "") -> None:
+        self.assertTrue(
+            self.service(FakeClient()).forward_index.record(
+                self.SCOPE,
+                list(ids),
+                text=text or self.FULL_FORWARD_TEXT,
+                images=[],
+            )
         )
+
+    def test_quoted_forward_empty_recorditem_uses_own_forward_index(self) -> None:
+        self.seed_index(("555", "666"))
+        message = self.build_raw(self.quoted_forward_raw())
         assert message is not None
         reply = message.message[0]
         self.assertIsInstance(reply, Reply)
@@ -1155,53 +1154,39 @@ class QuotedForwardLookupTests(MediaTestCase):
         self.assertEqual(parsed.quote.lookup_message_ids, ("777",))
         self.assertEqual(parsed.quote.message_id, "777")
 
-        with unittest.mock.patch(
-            "plugins.wechat_golem.golem_inbound_media.lookup_message_record",
-            return_value={"message_id": "777", "text": self.FULL_FORWARD_TEXT},
-        ) as lookup:
-            message = self.build_raw(raw)
-        lookup.assert_called_once_with(
-            ("777",),
-            "astrbot:GroupMessage:123@chatroom",
-        )
+        self.seed_index(("777",))
+        message = self.build_raw(raw)
         assert message is not None
         self.assertEqual(message.quoted_text, self.FULL_FORWARD_TEXT)
 
-    def test_quoted_forward_lookup_miss_keeps_placeholder(self) -> None:
-        with unittest.mock.patch(
-            "plugins.wechat_golem.golem_inbound_media.lookup_message_record",
-            return_value=None,
-        ) as lookup:
-            message = self.build_raw(self.quoted_forward_raw())
-        lookup.assert_called_once()
+    def test_quoted_forward_index_miss_keeps_placeholder(self) -> None:
+        message = self.build_raw(self.quoted_forward_raw())
         assert message is not None
         reply = message.message[0]
         self.assertIsInstance(reply, Reply)
         self.assertEqual(reply.message_str, "[聊天记录] 群聊的聊天记录")
         self.assertEqual(message.quoted_text, "[聊天记录] 群聊的聊天记录")
 
-    def test_quoted_forward_lookup_error_degrades_to_placeholder(self) -> None:
-        with unittest.mock.patch(
-            "plugins.wechat_golem.golem_inbound_media.lookup_message_record",
-            side_effect=OSError("disk gone"),
-        ):
-            message = self.build_raw(self.quoted_forward_raw())
+    def test_quoted_forward_corrupt_own_index_keeps_placeholder(self) -> None:
+        index_dir = self.root / "forward_records"
+        index_dir.mkdir(parents=True, exist_ok=True)
+        (index_dir / f"{self.SCOPE.encode('utf-8').hex()}.json").write_text(
+            "{not json", encoding="utf-8"
+        )
+        message = self.build_raw(self.quoted_forward_raw())
         assert message is not None
         self.assertEqual(message.quoted_text, "[聊天记录] 群聊的聊天记录")
 
-    def test_quoted_forward_render_switch_off_skips_lookup(self) -> None:
-        with unittest.mock.patch(
-            "plugins.wechat_golem.golem_inbound_media.lookup_message_record",
-        ) as lookup:
-            message = self.build_raw(
-                self.quoted_forward_raw(),
-                forward_record_render=False,
-            )
-        lookup.assert_not_called()
+    def test_quoted_forward_render_switch_off_keeps_placeholder(self) -> None:
+        self.seed_index(("555", "666"))
+        message = self.build_raw(
+            self.quoted_forward_raw(),
+            forward_record_render=False,
+        )
         assert message is not None
         self.assertEqual(message.quoted_text, "[聊天记录] 群聊的聊天记录")
 
-    def test_quoted_forward_with_embedded_items_skips_lookup(self) -> None:
+    def test_quoted_forward_with_embedded_items_keeps_item_text(self) -> None:
         inner = (
             "<msg><appmsg><title>群聊的聊天记录</title><type>19</type>"
             "<recorditem><recordinfo><title>群聊的聊天记录</title>"
@@ -1211,30 +1196,18 @@ class QuotedForwardLookupTests(MediaTestCase):
             "</dataitem></datalist></recordinfo></recorditem>"
             "</appmsg></msg>"
         )
-        with unittest.mock.patch(
-            "plugins.wechat_golem.golem_inbound_media.lookup_message_record",
-        ) as lookup:
-            message = self.build_raw(self.quoted_forward_raw(inner=inner))
-        lookup.assert_not_called()
+        message = self.build_raw(self.quoted_forward_raw(inner=inner))
         assert message is not None
         self.assertIn("- [甲 19:55] 完整条目", message.quoted_text)
 
-    def test_normal_text_quote_skips_lookup(self) -> None:
-        with unittest.mock.patch(
-            "plugins.wechat_golem.golem_inbound_media.lookup_message_record",
-        ) as lookup:
-            message = self.build("appmsg_refermsg.json", FakeClient())
-        lookup.assert_not_called()
+    def test_normal_text_quote_keeps_original_text(self) -> None:
+        message = self.build("appmsg_refermsg.json", FakeClient())
         assert message is not None
         self.assertEqual(message.quoted_text, "原话内容")
 
     def test_quoted_image_is_not_affected_by_forward_lookup(self) -> None:
         client = FakeClient(payloads={"emoji": PNG})
-        with unittest.mock.patch(
-            "plugins.wechat_golem.golem_inbound_media.lookup_message_record",
-        ) as lookup:
-            message = self.build("appmsg_refermsg_image.json", client)
-        lookup.assert_not_called()
+        message = self.build("appmsg_refermsg_image.json", client)
         assert message is not None
         self.assertEqual(message.quoted_media_kind, "image")
         self.assertEqual(message.quoted_media_state, "fetched")

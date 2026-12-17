@@ -11,7 +11,6 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import filter
 from astrbot.api.star import Context, Star
 
-from .golem_recall import inject_recent_recalls_into_request
 from .golem_quote_prompt import inject_quoted_forward_into_request
 from .golem_mention import inject_member_directory, rewrite_chain_mentions
 
@@ -71,38 +70,6 @@ class WechatGolemPlugin(Star):
         from .golem_adapter import GolemPlatformAdapter  # noqa: F401
 
         logger.info("wechat_golem: platform adapter registered.")
-
-    @filter.on_llm_request()
-    async def inject_recent_recalls(self, event, req) -> None:
-        """把本会话近期的微信撤回通知（含原文）追加到 LLM 系统提示词。
-
-        AstrBot 的群上下文只记录带 Plain/Image/Json 的消息；撤回事件保持
-        空消息链，不会进入 ``platform_message_history`` 或 ``GroupChatContext``。
-        因此由插件在每次 LLM 请求时按 ``unified_msg_origin`` 注入内存中的近期
-        撤回通知，会话之间互相隔离。
-        """
-        try:
-            if event.get_platform_name() != "wechat_golem":
-                return
-            injected = inject_recent_recalls_into_request(
-                req,
-                event.unified_msg_origin,
-            )
-            if injected:
-                logger.debug(
-                    "wechat_golem: injected recent recalls into LLM request (%s)",
-                    event.unified_msg_origin,
-                )
-            if inject_quoted_forward_into_request(event, req):
-                logger.debug(
-                    "wechat_golem: injected quoted forward into LLM request (%s)",
-                    event.unified_msg_origin,
-                )
-        except Exception as exc:  # noqa: BLE001 - 注入失败不影响正常 LLM 请求
-            logger.warning(
-                "wechat_golem: recall context injection failed: %s",
-                exc,
-            )
 
     def _resolve_adapter(self, event):
         """找到事件对应的 Golem 平台适配器（测试桩可用 event.platform）。"""

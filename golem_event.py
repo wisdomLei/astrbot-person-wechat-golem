@@ -59,9 +59,10 @@ class GolemMessageEvent(AstrMessageEvent):
         """如果当前事件是入站撤回通知，返回通知详情，否则返回 None。"""
         raw = getattr(self.message_obj, "raw_message", None)
         if isinstance(raw, dict):
-            notice = raw.get("golem_event")
-            if isinstance(notice, dict) and notice.get("kind") == "recall":
-                return notice
+            for key in ("golem_event", "archive_event"):
+                notice = raw.get(key)
+                if isinstance(notice, dict) and notice.get("kind") == "recall":
+                    return notice
         return None
 
     async def send_typing(self) -> None:

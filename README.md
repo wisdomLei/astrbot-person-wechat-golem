@@ -6,7 +6,7 @@
 > **重要：本插件只是 AstrBot 与 Golem Core 之间的桥，不包含 Golem Core 本体。**
 > 使用前需要自己部署并运行一个已登录微信的 Golem Core 服务，再在插件里填写它的 HTTP
 > 地址和鉴权 token。只安装本插件即可正常收发消息；消息归档增强是可选的，见下文
-> 「与消息归档插件 message_archive 的依赖」。
+> 「与消息归档插件 message_archive 的关系（可选）」。
 
 ## 前提条件
 
@@ -22,65 +22,42 @@
      token 第一行的文件；只有明确未启用 token 的本机 Core 才可以留空；
    * Core 的推送渠道启用 SSE：`[push] channels = ["sse"]`。
 3. **Python 依赖**：`aiohttp>=3.9`（见 `requirements.txt`；AstrBot 通常已自带）。
-4. **可选配套插件**：想完整使用「撤回原文反查」等增强时，再安装我们自己的
-   [`message_archive`](https://github.com/wisdomLei/astrbot-person-memory)；不安装不影响
-   核心聊天，详见下一节。
+4. **可选配套插件**：希望 AI 能按消息 ID 查询历史归档原文/图片/事件时，再安装
+   [`message_archive`](https://github.com/wisdomLei/astrbot-person-memory)（0.3.0+，
+   提供 AI 归档查询工具）；本适配器不读取归档目录，不装也完全不影响核心聊天，详见下一节。
 
-## 与消息归档插件 message_archive 的依赖
+## 与消息归档插件 message_archive 的关系（可选，无代码耦合）
 
-**只安装 `wechat_golem` 即可正常收发消息；`message_archive` 是可选配套插件，不装不影响
-核心聊天，但下列增强能力需要安装我们自己的
-[`message_archive`](https://github.com/wisdomLei/astrbot-person-memory)
-（公开仓库 `astrbot-person-memory` 里的 `message_archive` 插件）才会完整可用。**
+**只安装 `wechat_golem` 即可正常收发消息；`message_archive` 是完全可选的独立插件。**
+适配器不探测、不读取、不写入任何消息归档目录，也不依赖 `memory_person` 或其它插件的数据
+结构；它只通过 AstrBot 标准事件与平台中立的 `archive_event` 约定交接信息。
 
-| 能力 | 只装 `wechat_golem`（不装 `message_archive` / 旧 `memory_person`） | 安装 `message_archive` 后 |
+| 能力 | 本适配器本身 | 同时安装 `message_archive` 0.3.0+ 后 |
 | --- | --- | --- |
-| 核心消息收发：文本、图片、表情、语音、语音转写、视频、文件、引用、@、拍一拍（出站）、输入状态、主动发送、合并转发展开与记录图片下载 | ✅ 完全可用，不依赖归档插件 | 不变 |
-| 群资料、成员表、群名片优先、群聊 `[@名字]` 转真实 @、普通引用（文本/图片/语音/文件副本） | ✅ 完全可用，不依赖归档插件 | 不变 |
-| 入站撤回事件本身（`type=10002` 撤回通知、操作者/作者/提示语、进入后续 LLM 请求的撤回动作） | ✅ 正常送达；原文增强字段为空，`recalled_source=miss`，LLM 上下文注明“原文未找到” | ✅ 按 `newmsgid` 只读反查原文，附 `recalled_text` / `recalled_sender_id` / `recalled_sender_name` / `recalled_message_type` / `recalled_at`，`recalled_source=message_archive`；进入 LLM 上下文时带原文 |
-| 合并转发的入站解析、记录图片下载、插件自己的转发索引（文本 + 图片元数据）及引用合并转发时按索引回查正文/图片 | ✅ 正常；索引写入适配器自己的 `data/plugin_data/wechat_golem/forward_records/`，不创建 `message_archive` 目录 | 索引主目录改为 `<message_archive data_dir>/forward_records/`，仍兼容回退读旧目录 |
-| 引用合并转发但自身 `forward_records` 索引未命中（例如索引过期、功能上线前的旧转发），需要补全正文 | ❌ 保留 `[聊天记录] 标题` 占位，不报错、不影响消息投递 | ✅ 只读回查 `message_archive` 归档（兼容回退旧 `memory_person` 消息副本）补全文本；**只能补正文，拿不到记录里的图片** |
-| 其它全量消息归档反查（如引用已撤回消息、普通文本/图片引用的历史正文） | ❌ 不做；普通引用的文本/图片/语音/文件直接来自 `refermsg` 副本，本就不依赖归档 | 当前版本同样不做；适配器只在「撤回原文」与「引用转发索引未命中」两处读取归档 |
+| 核心消息收发、群名片优先、`[@名字]` 真实 @、合并转发、引用、拍一拍、撤回事件投递 | ✅ 完全可用 | 不变 |
+| 入站撤回事件 | ✅ 正常送达；空消息链事件，`raw_message["archive_event"]` 含 `kind=recall`、`target_message_id`、操作者/作者、提示文本等平台中立字段（同时保留 `golem_event` 兼容字段）；`recalled_*` 为空、`recalled_source=miss`；适配器只提供事件与数据，不向 LLM 注入任何撤回提示词 | 归档按标准事件落盘；归档插件自行根据 `archive_event` 生成近期撤回提示并注册 `archive_get_message`，AI 可据此查询原文/附件/图片 |
+| 引用合并转发时按自身索引回查正文/图片 | ✅ 正常；转发索引永远写适配器自己的 `data/plugin_data/wechat_golem/forward_records/<hex(scope)>.json`（有界 7 天缓存） | 不变；适配器不会读取归档里的任何旧转发索引 |
+| 其它历史消息/撤回原文/原图查询 | 不做；普通引用仍直接来自 `refermsg` 副本 | 由归档插件注册的 AI 工具 `archive_search_messages` / `archive_get_message` / `archive_recent_messages` 提供（默认仅当前会话，跨会话需归档插件管理员配置开启） |
 
-### 归档与转发索引的实际存储位置
+### 数据目录
 
-* **只读消息归档**： adapter 按 `scope` 目录读取
-  `<message_archive data_dir>/messages/<hex(scope)>/<YYYY-MM-DD>.jsonl`
-  （旧 `memory_person` 回退路径为 `<memory_person data_dir>/memory/messages/...` 或
-  `<memory_person data_dir>/messages/...`，仅目录存在时读取）。
-  `message_archive data_dir` 默认是 `data/plugin_data/message_archive/`；若
-  `message_archive` 配置了 `data_dir`（配置文件 `data/config/message_archive_config.json`，
-  相对路径相对 `data/plugin_data/message_archive/` 解析，绝对路径原样使用），则跟随该目录。
-* **转发索引 `forward_records`**（插件自己的有界索引，7 天 / 每会话 200 条 / 单文件 2 MiB）：
-  * **已安装 `message_archive`**（`data/plugin_data/message_archive/` 目录存在，或配置的
-    `data_dir` 目录存在）：主写 `<message_archive data_dir>/forward_records/<hex(scope)>.json`；
-    读取时先查归档目录，找不到再回退旧 `data/plugin_data/wechat_golem/forward_records/`；
-    写归档目录失败时才尝试回退写旧目录。
-  * **未安装 `message_archive`**：主写适配器自己的
-    `data/plugin_data/wechat_golem/forward_records/<hex(scope)>.json`，**不会**替未安装的插件
-    新建 `data/plugin_data/message_archive/`（也不会新建 `memory_person` 目录）。
-  * 安装/卸载 `message_archive` 后建议重启 AstrBot，让适配器在启动时重新选择主索引目录；
-    `message_archive` 启动时会按其文档幂等复制旧索引到自己的目录（不覆盖已有文件）。
-  * 索引只保存渲染文本、图片 CDN 下载标识和已落盘本地路径，不保存原始 XML；文件损坏、
-    目录只读或写入失败都会安静降级，只在所有候选目录都写失败时打一条 WARNING，不影响
-    消息投递。
+* 适配器自己的运行数据全部在 `data/plugin_data/wechat_golem/`：
+  * `inbound/`：入站媒体缓存（按大小/TTL 清理）；
+  * `forward_records/<hex(scope)>.json`：合并转发小索引（7 天 / 每会话 200 条 / 单文件
+    2 MiB），只存渲染文本、图片 CDN 下载标识与已落盘本地路径，不存原始 XML。
+* 适配器不会创建或读取 `plugin_data/message_archive/`、`plugin_data/memory_person/` 等
+  其它插件目录；归档插件未安装、不可用、目录损坏都不会让适配器产生 ERROR。
+* **旧索引提示**：如果历史版本曾把转发索引写在其它插件数据目录（例如旧版
+  `message_archive/forward_records/`），新版本会直接忽略它，不读也不报错；这些旧条目本就有
+  7 天 TTL。确需保留时可手动把其中的 `*.json` 复制到
+  `data/plugin_data/wechat_golem/forward_records/`，不复制也不会影响入站与引用占位降级。
 
-### 未安装时的降级表现
+### 隐私提示
 
-不安装 `message_archive` 或旧 `memory_person` 时：适配器正常加载、连接 Golem Core、收发
-文本/图片/语音/视频/文件/群资料/@/拍一拍等核心能力；归档目录不存在、文件为空/损坏、
-权限不足或配置损坏时，撤回反查与引用归档回查都静默返回未命中，不抛异常、不刷
-ERROR/Traceback、不阻塞消息；转发索引仍写适配器自己的目录并可供引用回查。日志表现：
-撤回为 INFO `inbound recall target=... hit=False source=miss`；引用转发索引未命中为 debug
-日志并保留占位；只有转发索引所有候选目录都写失败时才有 WARNING。
-
-### 安装建议与隐私提示
-
-想让撤回原文和引用转发回查尽量完整，请同时安装
-[`astrbot-person-memory`](https://github.com/wisdomLei/astrbot-person-memory) 仓库里的
-`message_archive` 插件（安装方式见该仓库 README）。注意：归档会把消息明文保存在本地
-数据目录，默认永久保留；如介意隐私，请按 `message_archive` 的文档调整数据目录或保留
-策略，或不安装该插件。
+`message_archive` 会把收到的消息明文与媒体保存在其数据目录（默认永久保留）。是否安装、
+数据目录与保留策略完全由归档插件自己的配置决定；如介意隐私可以不安装，或按归档插件
+README 调整数据目录/保留天数。本适配器自身只保留 7 天有界转发文本索引和 24 小时默认
+入站媒体缓存。
 
 ## 能力矩阵
 
@@ -93,11 +70,11 @@ ERROR/Traceback、不阻塞消息；转发索引仍写适配器自己的目录�
 | 语音转写 | ✅ 已支持（可关） | 入站语音调用 `POST /api/message/transcribe/voice`，成功时保留 `Record` 并追加文字；与 `download_voice` 可独立组合，见下文策略 |
 | 视频 | ✅ 已支持（可关下载） | 入站 `type=43` → `Video`；`download_video=false` 时只保留 `[视频]`；出站 `POST /api/message/video` |
 | 文件 | ✅ 已支持（可关下载） | 入站 appmsg 文件 → `File`；`download_files=false` 时只保留 `[文件] 名称`；出站 `POST /api/message/file` |
-| 引用 | ✅ 已支持 | 入站 `<refermsg>` → `Reply`（外围 XML 损坏时也能从原文恢复 `refermsg`）；被引用的图片/语音/文件按同一套 `MediaSpec` 下载后挂进 `Reply.chain`，并在消息上标记 `quoted_media_kind/state`；引用「合并转发」且引用副本为空/退化时按 `svrid`/`newid`/`new_id` 回查插件自己的转发索引（索引未命中时可选回退 `message_archive`/`memory_person` 文本归档），补全正文并把记录里的图片挂进 `Reply.chain`；`on_llm_request` 兜底把转发正文与 `[图片]` 占位注入当前请求且不重复；出站 `Reply` → `POST /api/message/quote` |
+| 引用 | ✅ 已支持 | 入站 `<refermsg>` → `Reply`（外围 XML 损坏时也能从原文恢复 `refermsg`）；被引用的图片/语音/文件按同一套 `MediaSpec` 下载后挂进 `Reply.chain`，并在消息上标记 `quoted_media_kind/state`；引用「合并转发」且引用副本为空/退化时按 `svrid`/`newid`/`new_id` 回查插件自己的转发索引，补全正文并把记录里的图片挂进 `Reply.chain`（索引未命中时保留占位，不读其它插件目录）；`on_llm_request` 兜底把转发正文与 `[图片]` 占位注入当前请求且不重复；出站 `Reply` → `POST /api/message/quote` |
 | @ | ✅ 已支持 | 入站 `source/atuserlist` → `At`；出站群聊 `At` → `remind` + 正文 `@昵称`；群聊 AI 用 `[@名字]` 标记真实 @ 成员（见下文）；`@所有人`/`AtAll` 未单独支持 |
 | 拍一拍 | ⚠️ 部分 | 出站 `Poke` → `POST /api/message/pat`；入站没有可靠的拍一拍事件 |
 | 撤回（出站） | ✅ 已支持 | 仅限本适配器发出且保存过回执的消息 |
-| 撤回（入站） | ✅ 已支持 | `type=10002` 的 `revokemsg` 系统消息 → 撤回通知事件；可选借助 `message_archive`（回退旧 `memory_person` 副本）附上原文，并把撤回记录注入后续 LLM 请求 |
+| 撤回（入站） | ✅ 已支持 | `type=10002` 的 `revokemsg` 系统消息 → 撤回通知事件（空消息链 + `archive_event`/`golem_event` 平台中立信息）；适配器只投递事件与字段，不做 LLM 提示词注入；如安装 `message_archive`，由归档插件按自己的记录注入近期撤回提示并提供 `archive_get_message` 工具 |
 | 输入状态 | ✅ 已支持 | `start_typing` / `stop_typing` |
 | 群资料与成员 | ✅ 已支持 | 群名、成员数、成员表；群聊发送者名字优先群名片（`display_name`），成员目录注入群聊 LLM 请求；公告已抓取但 `Group` 没有公告字段 |
 | 主动发送 | ✅ 已支持 | `send_by_session` 直接把 `session_id` 当 receiver |
@@ -181,69 +158,43 @@ if notice:
     text = notice["text"]                     # 微信提示语
 ```
 
-### 撤回原文：可选复用 message_archive 的消息归档
+### 撤回事件字段与平台中立约定
 
-撤回通知本身没有正文。适配器**不另存一份消息缓存**；未安装 `message_archive` 时撤回通知
-照常送达，只是 `recalled_*` 为空、`recalled_source=miss`。安装
-[`message_archive`](https://github.com/wisdomLei/astrbot-person-memory) 后，适配器会在
-收到撤回时按 `newmsgid` 去消息归档里只读反查原消息：
+撤回通知本身没有正文，适配器**不读取任何归档目录，也不另存一份持久化消息缓存**，撤回事件
+照常送达。适配器在 `raw_message` 里同时写入：
 
-```text
-<message_archive 数据目录>/messages/<hex(scope)>/<YYYY-MM-DD>.jsonl
-```
+* `raw_message["archive_event"]`（平台中立、消息归档插件按约定读取）：包含
+  `kind="recall"`、`target_message_id`（被撤回消息 ID）、`text`（提示语）、
+  `operator_id`/`operator_name`、`author_id`/`author_name`（管理员撤回成员消息时为空）、
+  `room_id`、`member_revoke`；
+* `raw_message["golem_event"]`（本适配器兼容字段）：同样字段加上空的 `recalled_text` /
+  `recalled_sender_id` / `recalled_sender_name` / `recalled_message_type` / `recalled_at`，
+  `recalled_source="miss"`。
 
-* 优先读取 `message_archive` 的归档目录；找不到时回退旧 `memory_person` 的消息副本路径
-  （兼容未迁移/旧数据）：`data/plugin_data/memory_person/memory/messages` 与
-  `data/plugin_data/memory_person/messages`（先按 `memory_person` 配置的
-  `messages_dir` / `data_dir` 推导，目录不存在就跳过）。
-* `scope` 是 AstrBot 的 `unified_msg_origin`，格式
-  `platform_id:message_type:session_id`；目录名是它的 UTF-8 hex，与
-  `message_archive` / `memory_person` 的 `MessageStore` 一致。
-* 每行的 `message_id` 就是平台消息 ID（适配器侧 `new_id or core_id`），与撤回
-  通知里的 `newmsgid` 精确匹配。
-* 查找顺序：先扫当前会话今天/昨天/前天三个文件；没命中再按修改时间从新到旧
-  扫其他会话近一天的文件。上限为 32 个文件、单文件 8 MiB / 5 万行、单次
-  1 秒；`text` 截断到 500 字。归档未命中时再按同样规则回退旧副本。
-* 命中后 `golem_event` 增加：
+`event.get_recall_notice()` 优先读 `golem_event`，缺失时回退读 `archive_event`。上层插件可
+按平台中立字段处理，不需要依赖适配器专属字段名。
 
 | 字段 | 说明 |
 | --- | --- |
-| `recalled_text` | 原消息文本（富媒体是 `[图片]` 这类占位摘要），最多 500 字 |
-| `recalled_sender_id` / `recalled_sender_name` | 原作者 |
-| `recalled_message_type` | 原消息组件类型（`text` / `image` / `voice` / …） |
-| `recalled_at` | 原消息时间（带时区 ISO 字符串） |
-| `recalled_source` | `message_archive`（归档命中）/ `memory_person`（旧副本回退命中）/ `miss`（未命中/不可用） |
+| `target_message_id` | 被撤回消息的服务端 ID（`newmsgid`） |
+| `operator_id` / `operator_name` | 操作者（撤回人） |
+| `author_id` / `author_name` | 作者；管理员撤回成员消息时为空，不张冠李戴 |
+| `text` | 微信提示语 |
+| `kind` | 固定为 `recall` |
+| `recalled_*` / `recalled_source` | 兼容字段：适配器不再反查原文，固定为空与 `miss` |
 
-注意：
+### 撤回事件只提供数据，不注入 LLM 提示词
 
-* 反查依赖 `message_archive`（或旧回退的 `memory_person`）已采集到这条消息；
-  未安装、未启用、目录不存在、文件损坏、配置损坏、权限不足或消息早于采集开始时，
-  静默降级为只有撤回通知，`recalled_*` 为空、`recalled_source=miss`，撤回事件本身
-  不会失败，也不会创建 `message_archive` / `memory_person` 目录。
-* 消息副本按天分文件，跨重启不影响；但重启前没有采集到的旧消息自然查不到。
-* 机器人自己发出的消息在出站记录里没有平台消息 ID，按 `newmsgid`
-  查不到；反查命中主要覆盖他人发来的入站消息。
-* 撤回后的内容仍以微信提示语为准；反查成功只代表“适配器曾收到过这条消息”。
-* 管理员撤回他人消息时，微信只给出管理员，作者未知，`author_id` 留空而不是张冠李戴；
-  若反查命中，原作者以 `recalled_sender_id` / `recalled_sender_name` 为准。
-* 撤回收到的 `newmsgid` 与服务端 `new_id` 对应；可用于清理自己保存的消息索引。
+本适配器只负责**投递撤回事件并按通用约定填写 `raw_message["archive_event"]` 数据**
+（`kind=recall`、`target_message_id`、操作者/作者、提示文本等），不保存进程内撤回上下文，
+不注册撤回相关的 `on_llm_request` 钩子，也不生成任何面向 AI 的撤回提示文案；
+`WechatGolemPlugin` 的 `on_llm_request` 仅保留引用合并转发与群成员目录等功能。
 
-### 撤回信息进入后续 LLM 请求
-
-AstrBot 的群上下文（`group_icl_enable` / `GroupChatContext`）和
-`platform_message_history` 都只记录带 `Plain/Image/Json` 的消息；撤回事件保持空消息链，
-不会自动进入这些上下文。插件因此在 `WechatGolemPlugin` 注册 `@filter.on_llm_request()`：
-
-* 适配器每次提交撤回事件（命中或未命中原文都算）时，把 `golem_event` 通知抄一份到
-  进程内的 `RecallContextStore`，按 `unified_msg_origin` 会话隔离；只存撤回通知元数据
-  （操作者、原作者、时间、原文摘要等），**不另建持久化消息存储**。
-* 每个会话保留最近 **5** 条、TTL **30 分钟**，全局最多 256 个会话；重复通知按
-  `target_message_id` 去重。重启后内存队列清空，历史撤回不再注入。
-* 该会话下一次 LLM 请求时，把命中的撤回记录以
-  `<recent_message_recalls>...</recent_message_recalls>` 追加到 `req.system_prompt` 末尾
-  （同一请求重复调用不会重复追加）；未命中原文时也会列出撤回动作并注明“原文未找到”。
-* 其他平台或 `wechat_golem` 的其他会话不会看到这些记录；`get_recall_notice()` 行为不变。
-* 撤回命中/未命中日志仍为 INFO：`inbound recall target=... hit=... source=...`。
+面向 AI 的撤回提示词属于人格描述或消息归档插件：安装 [`message_archive`](https://github.com/wisdomLei/astrbot-person-memory)
+0.3.0+ 后，归档插件会根据自己采集到的标准事件与 `archive_event.kind == "recall"` 记录，
+在下一轮 LLM 请求里以平台中立文案注入近期撤回事件提示（含被撤回消息 ID 与工具用法），
+并注册 `archive_get_message` 供 AI 查询原文、附件与原图；本适配器不读取归档，也不依赖
+该插件。撤回提交通知日志仍为 INFO：`inbound recall target=... operator=...`。
 
 ## 引用「合并转发」聊天记录
 
@@ -252,27 +203,21 @@ AstrBot 的群上下文（`group_icl_enable` / `GroupChatContext`）和
 不在引用副本里。适配器在 `forward_record_render=true` 时这样处理：
 
 * **入站时**把整条转发记录的渲染文本（纯文本记录也写；图片下载关闭或
-  `forward_record_max_images=0` 时仍写文本）和图片下载标识写进有界转发索引：
-  * 已安装 `message_archive`（`data/plugin_data/message_archive/` 或配置的
-    `data_dir` 存在）时，主写 `<message_archive data_dir>/forward_records/<hex(scope)>.json`，
-    写失败时才回退写 `data/plugin_data/wechat_golem/forward_records/`；
-  * 未安装时直接写 `data/plugin_data/wechat_golem/forward_records/<hex(scope)>.json`，
-    不会替未安装的插件创建 `data/plugin_data/message_archive/` 目录。
+  `forward_record_max_images=0` 时仍写文本）和图片下载标识写进适配器自己的有界转发索引
+  `data/plugin_data/wechat_golem/forward_records/<hex(scope)>.json`；不探测、不读取、
+  不写入任何其它插件目录，写失败返回失败并打 WARNING，不影响消息投递。
   索引按 scope 分文件，保留 **7 天**、每个会话最多 **200** 条、单文件最多
   **2 MiB**，只存文本和 `cdndataurl`/`cdndatakey` 等下载标识（以及下载成功后
-  的本地路径），不存原始 XML。损坏的索引文件按空索引处理并在下次写入时覆盖；
-  全部候选目录都写失败只打 WARNING，不影响消息投递。
-* 读取时按同样优先级：已安装归档时先查归档目录，找不到（或旧文件尚未迁移）再查
-  `data/plugin_data/wechat_golem/forward_records/`，两边都有时归档优先；未安装时只查
-  适配器自己的目录。安装 `message_archive` 后建议重启 AstrBot，使其启动迁移逻辑和
-  适配器目录选择生效。
-* 取 `refermsg` 的 `svrid` / `newid` / `new_id` 作为候选 ID，先查上面的索引；
+  的本地路径），不存原始 XML。损坏的索引文件按空索引处理并在下次写入时覆盖。
+* 读取时只查上述自己的索引；其它插件目录里的旧索引会被忽略（有 7 天 TTL，过期自动失效）。
+* 取 `refermsg` 的 `svrid` / `newid` / `new_id` 作为候选 ID，查上面的索引；
   命中后替换引用正文，并把图片 Spec 追加进 `QuoteInfo.media`，随后由
   `_materialize_quote_media` 下载（优先复用已落盘的本地文件）后挂进
   `Reply.chain`。模型看到的 `<Quoted Message>` 里既有转发正文，也有记录里的图片。
-* 索引未命中时（例如本功能上线前收到的转发、索引过期或损坏）若装有
-  `message_archive`，退回消息归档（回退旧 `memory_person` 副本）只读反查文本；此时只能
-  补全正文，拿不到图片。未安装归档插件时保留 `[聊天记录] 标题` 占位并静默降级。
+* 索引未命中时（例如本功能上线前收到的转发、索引过期或损坏）保留 `[聊天记录] 标题`
+  占位并静默降级，不读取其它插件归档。若同时装有 `message_archive`，AI 可在需要时用
+  `archive_search_messages` / `archive_get_message` 查询归档里保存的转发文本（但本适配器
+  不会自动改写成引用块，图片仍只能靠自身索引回查）。
 * 识别引用转发卡片时兼容以下失真形态：`refermsg/content` 为空或退化成
   `[应用消息]`/纯文本占位、副本只有标题/`<des>` 预览且 `<recorditem>` 为空或
   `<datalist count="0"/>`、外围 appmsg XML 因未转义字符解析失败（仍从原文正则
@@ -284,8 +229,8 @@ AstrBot 的群上下文（`group_icl_enable` / `GroupChatContext`）和
   检查请求，若 AstrBot 尚未把 `<Quoted Message>`（或同一段转发正文）放进
   `extra_user_content_parts`/`prompt`，就把转发正文（含 `[图片]` 占位）以
   `<Quoted Message>` 块追加到 `req.prompt`；重复调用或宿主已生成引用块时跳过，
-  普通文本/图片引用不受影响，撤回注入仍独立追加到 `system_prompt`。
-* 查不到、归档不可用、开关关闭、引用副本本身已内嵌完整
+  普通文本/图片引用不受影响。
+* 查不到、索引损坏/过期、开关关闭、引用副本本身已内嵌完整
   `recorditem` 或普通文本/图片引用时，都保持原有行为；不影响被引用图片的下载与
   `quoted_media_*` 标记。
 
@@ -421,8 +366,9 @@ WebUI →「平台」→ 新增平台 → 选「微信（Golem）」。平台页
 - AstrBot 把平台配置保存在 `data/cmd_config.json` 的 `platform` 列表里；通过 WebUI 修改
   后保存并重载平台/重启 AstrBot 最稳妥。适配器自己的运行数据在
   `data/plugin_data/wechat_golem/`（入站媒体 `inbound/`、转发索引 `forward_records/`）。
-- 若同时安装 `message_archive`，它的配置在 `data/config/message_archive_config.json`
-  （`data_dir` 等字段按 `message_archive` 文档设置）。
+- 若同时安装 `message_archive`，它完全由自己的配置控制（`data/config/message_archive_config.json`，
+  `data_dir` / `ai_tools_enabled` / `ai_tool_cross_scope` 等字段按 `message_archive` 文档设置），
+  本适配器不读取其目录或配置。
 - Core 的推送渠道必须启用 SSE：
 
   ```toml
@@ -480,8 +426,8 @@ C:\path\to\AstrBot\.venv\Scripts\python.exe -m pip install -r requirements.txt
    `download_*` 开关保持开启）。群聊里可以发「@机器人」或在回复里测试 `[@群成员名字]` 真实 @。
    联调时只给已登录账号自己或可信成员发测试消息，避免打扰真实联系人。
 5. **单独安装（未装 `message_archive`）验证**：在微信里撤回一条消息，日志出现
-   `inbound recall target=... hit=False source=miss` 是正常降级，撤回通知事件仍会送出；
-   不需要安装归档插件就能正常聊天。
+   `inbound recall target=... operator=...`，撤回通知事件照常送出、`recalled_source=miss`；
+   不需要归档插件就能正常聊天，也不会创建其它插件目录。
 
 ### 常见问题排查
 
@@ -493,10 +439,10 @@ C:\path\to\AstrBot\.venv\Scripts\python.exe -m pip install -r requirements.txt
 | 提示 HTTP 503 / `core push is disabled` | Core 未开启 SSE 推送：在 Core 配置里设置 `[push] channels = ["sse"]` 后重启 Core |
 | 日志 `wechat is not logged in yet` / 收不到入站消息 | Core 对应微信账号未登录或已掉线，按 Golem Core 文档重新登录并确认 `GET /api/login/status` 状态 |
 | 消息发出去了但机器人不回复 | 适配器只负责收发；检查 AstrBot 的唤醒前缀、@ 唤醒、模型/provider 配置和插件启用状态 |
-| 撤回通知能看到，但没有撤回原文 | 单独安装适配器时的预期行为（`hit=False source=miss`）；如需原文反查，安装并启用 [`message_archive`](https://github.com/wisdomLei/astrbot-person-memory)，并确认其 `data_dir` / `messages` 已采集到消息 |
-| 引用合并转发只能看到 `[聊天记录] 标题` | 该转发入站时未写入自身 `forward_records` 索引（例如索引过期、功能上线前收到、关闭了 `forward_record_render`）；未装 `message_archive` 时只能保留占位；安装后可只读回查正文（图片仍只能靠自身索引） |
+| 撤回通知能看到，但没有撤回原文 | 预期行为：适配器只投递事件与 `archive_event` 数据、不读取归档，`recalled_source=miss`；AI 提示词由人格或归档插件负责。安装并启用 [`message_archive`](https://github.com/wisdomLei/astrbot-person-memory) 0.3.0+ 且采集到该消息后，归档插件会注入平台中立的近期撤回提示并注册 `archive_get_message` 供 AI 查询原文/原图 |
+| 引用合并转发只能看到 `[聊天记录] 标题` | 该转发入站时未写入自身 `forward_records` 索引（例如索引过期超过 7 天、功能上线前收到、关闭了 `forward_record_render`、或旧版本写在归档目录而新版忽略）；可让 AI 用 `archive_search_messages` 查归档里的转发文本（图片仍只能靠自身索引） |
 | 群名片或 `[@名字]` 名单不更新 | 群资料/成员缓存默认 600 秒（`group_profile_cache_ttl_s`）；等待缓存过期重试或重启/重载，或确认 Core 能返回群成员资料 |
-| 日志里看到 `forward index write failed ...`（WARN） | 转发索引主目录和回退目录都不可写（权限/只读/路径被占用）；修复 `data/plugin_data/wechat_golem/forward_records/` 或归档数据目录权限，单条消息投递不受影响 |
+| 日志里看到 `forward index write failed ...`（WARN） | 适配器自己的 `data/plugin_data/wechat_golem/forward_records/` 不可写（权限/只读/路径被占用）；修复该目录权限即可，单条消息投递不受影响 |
 
 ## 排查：看哪行日志
 
@@ -516,8 +462,8 @@ C:\path\to\AstrBot\.venv\Scripts\python.exe -m pip install -r requirements.txt
 | 入站富媒体失败 | `inbound ... download failed` / `rich inbound failed, degrading to placeholder`（debug） |
 | 语音转写失败 | `voice transcribe failed (message_id=... new_id=... size=... format=...)`（WARN） |
 | 文件上传通知 | `skip appmsg upload notice`（debug，已丢弃） |
-| 入站撤回 | `inbound recall target=... hit=... source=...`（INFO，`hit=false` 表示未命中原文） |
-| 转发索引写失败 | `forward index write failed scope=...`（WARN；只有全部候选目录都失败才出现） |
+| 入站撤回 | `inbound recall target=... operator=...`（INFO） |
+| 转发索引写失败 | `forward index write failed scope=...`（WARN；只写适配器自己的目录） |
 | 发送结果未知 | `send outcome unknown, NOT retrying`（**不会重发**） |
 | 撤回缺回执 | `cannot revoke message ... needs the stored client_id` |
 | 撤回结果未知 | `revoke outcome unknown, NOT retrying` |
@@ -571,10 +517,11 @@ C:\path\to\AstrBot\.venv\Scripts\python.exe -m pip install -r requirements.txt
 测试数据取自 relaybot Go 适配器里的真实报文形状，覆盖私聊文本、群文本含 @、群文本无 @、
 空消息、超大消息、`code=-1`、OutcomeUnknown 不重试、出站媒体拆分、入站富媒体与引用解析、
 下载开关关闭时零下载请求、缓存超限按最旧淘汰、真实语音转写的 new_id/size/format 参数、
-空转写与转写失败、74 号文件上传通知去重、群资料缓存命中/过期/失败退避、入站撤回、
-撤回原文反查（命中/未命中/目录缺失/坏行/跨 scope/截断/权限失败）、撤回记录注入 LLM 请求、
+空转写与转写失败、74 号文件上传通知去重、群资料缓存命中/过期/失败退避、入站撤回与
+平台中立 `archive_event` 字段、适配器不注入撤回提示词也不创建其它插件目录、
 合并转发展开与记录图片下载、文本/图片转发索引与引用合并转发正文回查、兜底注入 LLM 请求、
-单独安装（无 `message_archive` / `memory_person`）时核心收发与归档降级、群名片优先与成员目录、
+单独安装时核心收发与降级（忽略其它插件目录里的旧索引、不创建其它插件目录、写入失败不抛错）、
+群名片优先与成员目录、
 `[@名字]` 改写（歧义/名单外/分段回复/`Reply`）、出站撤回/拍一拍、配置 schema 解析等。
 
 在 AstrBot 插件布局（`plugins/wechat_golem/`）或公开适配器仓库根目录（根目录即插件目录）
@@ -631,5 +578,4 @@ python tools/check_no_leaks.py --all
 
 ## 许可证
 
-本项目采用 [GNU Affero General Public License v3.0](LICENSE)（AGPL-3.0）开源，与 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 宿主及同系列 strbot-person-memory 插件一致。
-
+本项目采用 [GNU Affero General Public License v3.0](LICENSE)（AGPL-3.0）开源，与 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 宿主及同系列 astrbot-person-memory 插件一致。

@@ -55,7 +55,6 @@ from .golem_mapper import (
     build_astrbot_message,
     unwrap_string,
 )
-from .golem_recall import archive_forward_records_root, lookup_message_record
 
 IMAGE_MESSAGE_TYPE = 3
 VOICE_MESSAGE_TYPE = 34
@@ -2040,27 +2039,11 @@ class InboundMediaService:
         self.cache_ttl_s = max(0, int(cache_ttl_s))
         self._last_prune = 0.0
         # 索引不能放进 inbound 目录：prune() 会按 TTL 删除那里的一切文件。
-        # 装了 message_archive（插件数据目录/配置的数据目录存在）时默认写入
-        # 归档目录并回退读旧 wechat_golem/forward_records；没装时直接写适配器
-        # 自己的 wechat_golem/forward_records，不替未安装的插件建目录。
-        legacy_root = self.root.parent / "forward_records"
-        if forward_index_root:
-            index_root = Path(forward_index_root)
-            fallback_roots: list[Path] = []
-        else:
-            try:
-                archive_root = archive_forward_records_root()
-            except Exception:  # noqa: BLE001 - 目录探测失败按未安装降级
-                archive_root = None
-            if archive_root is not None and archive_root != legacy_root:
-                index_root = archive_root
-                fallback_roots = [legacy_root]
-            else:
-                index_root = legacy_root
-                fallback_roots = []
-        self.forward_index = ForwardImageIndex(
-            index_root, fallback_roots=fallback_roots
-        )
+        # 永远写适配器自己的 ``<plugin_data>/wechat_golem/forward_records``，
+        # 不探测/不读取其它插件的目录，也不替未安装的插件建目录。
+        default_root = self.root.parent / "forward_records"
+        index_root = Path(forward_index_root) if forward_index_root else default_root
+        self.forward_index = ForwardImageIndex(index_root)
 
     def _directory(self, kind: str) -> Path:
         directory = self.root / kind
@@ -2519,17 +2502,11 @@ async def _resolve_quoted_forward_text(
     media: InboundMediaService | None = None,
     forward_record_max_images: int = DEFAULT_FORWARD_RECORD_MAX_IMAGES,
 ) -> QuoteInfo:
-    """引用转发卡片正文缺失时，按引用消息 id 回查原文与图片。
+    """引用转发卡片正文缺失时，按引用消息 id 回查适配器自己的转发索引。
 
-    回查优先级：
-
-    1. 适配器自己的转发索引：装了 ``message_archive`` 时写归档数据目录
-       ``forward_records/<hex(scope)>.json``（读时回退
-       ``wechat_golem/forward_records``）；没装时直接写
-       ``wechat_golem/forward_records``。入站时写入渲染文本 + 图片元数据，
-       文本和图片一次拿全；未装归档插件时也能独立工作；
-    2. ``message_archive`` 归档（回退旧 ``memory_person`` 副本）：索引未命中时
-       只读反查文本，兼容本功能上线前收到的转发；未安装时查不到就静默保持占位。
+    只查本适配器自己的 ``plugin_data/wechat_golem/forward_records`` 有界索引
+    （默认 7 天 TTL）：入站时写入渲染文本 + 图片元数据，文本和图片一次拿全。
+    不读取任何其它插件目录；索引未命中、损坏或不可用时静默保持现有占位。
 
     微信的引用副本里 ``<recorditem>`` 可能为空，只留下 ``[聊天记录] 标题``；
     命中后替换引用正文，并把图片 Spec 追加进 ``QuoteInfo.media``，随后由
@@ -2563,7 +2540,7 @@ async def _resolve_quoted_forward_text(
                 candidate_ids,
                 scope,
             )
-        except Exception as exc:  # noqa: BLE001 - 索引坏了就退回消息归档
+        except Exception as exc:  # noqa: BLE001 - 索引坏了按未命中处理
             logger.debug(
                 "wechat_golem(%s): forward index lookup failed ids=%s: %s",
                 platform_id,
@@ -2584,38 +2561,12 @@ async def _resolve_quoted_forward_text(
         # 只有占位文本时才需要替换正文；副本里已有条目文本就沿用原文本。
         full_text = (index_entry.text if index_entry is not None else "").strip()
         if not full_text:
-            # 索引未命中（或索引里没有文本）：退回消息归档（兼容旧 memory_person 副本）。
-            try:
-                record = await asyncio.to_thread(
-                    lookup_message_record,
-                    candidate_ids,
-                    scope,
-                )
-            except Exception as exc:  # noqa: BLE001 - 反查失败退回现有占位
-                logger.debug(
-                    "wechat_golem(%s): quoted forward lookup failed ids=%s: %s",
-                    platform_id,
-                    ",".join(candidate_ids),
-                    exc,
-                )
-                record = None
-            if record is None:
-                logger.debug(
-                    "wechat_golem(%s): quoted forward lookup miss ids=%s scope=%s",
-                    platform_id,
-                    ",".join(candidate_ids),
-                    scope,
-                )
-            else:
-                full_text = unwrap_string(record.get("text")).strip()
-                if full_text:
-                    logger.debug(
-                        "wechat_golem(%s): quoted forward memory lookup hit "
-                        "ids=%s scope=%s",
-                        platform_id,
-                        ",".join(candidate_ids),
-                        scope,
-                    )
+            logger.debug(
+                "wechat_golem(%s): quoted forward index miss ids=%s scope=%s",
+                platform_id,
+                ",".join(candidate_ids),
+                scope,
+            )
 
     specs: list[MediaSpec] = []
     if index_entry is not None and image_limit > 0:
@@ -2842,10 +2793,10 @@ async def build_rich_message(
                 replace(spec, local_path=local_path) if local_path else spec
             )
 
-    # 入站时把文本 + 图片元数据写进插件自己的小索引；引用场景按
-    # svrid/newid 回查，不必依赖 memory_person，也不受内存缓存影响。
-    # 纯文本记录、关闭图片下载或 forward_record_max_images=0 时也要写
-    # 文本索引，这样引用回查不依赖 message_archive 也能补全正文。
+    # 入站时把文本 + 图片元数据写进适配器自己的转发索引；引用场景按
+    # svrid/newid 回查，不读取其它插件目录，也不受内存缓存影响。
+    # 纯文本记录、关闭图片下载或 forward_record_max_images=0 时也要写文本索引，
+    # 这样引用回查不依赖图片下载也能补全正文。
     # 即使图片全部下载失败也照写：引用时可以再试一次 CDN。
     if parsed.is_forward_record and forward_record_render:
         scope = _scope_for_inbound(inbound, self_id)

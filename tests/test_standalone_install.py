@@ -1,8 +1,8 @@
-"""单独安装 wechat_golem（无 message_archive / 无 memory_person）的降级测试。
+"""单独安装 wechat_golem 的降级测试（永远不依赖/不读取其它插件目录）。
 
-覆盖：目录全部不存在、目录存在但为空/损坏、权限/写入失败、转发索引落到
-适配器自己的 plugin_data/wechat_golem/forward_records、不误建
-plugin_data/message_archive/，以及核心收发、撤回通知、引用转发回查。
+覆盖：转发索引永远写到适配器自己的 plugin_data/wechat_golem/forward_records、
+忽略其它插件目录里的旧索引、写入失败不报错不抛异常、不创建其它插件目录，
+以及核心收发、撤回通知、引用转发回查。
 """
 
 from __future__ import annotations
@@ -38,13 +38,7 @@ from plugins.wechat_golem.golem_inbound_media import (  # noqa: E402
 )
 from plugins.wechat_golem.golem_mapper import parse_inbound  # noqa: E402
 from plugins.wechat_golem.golem_recall import (  # noqa: E402
-    archive_forward_records_root,
-    archive_messages_root,
-    legacy_forward_records_root,
-    lookup_message_record,
-    lookup_recalled_message,
-    memory_messages_root,
-    message_roots,
+    forward_records_root,
     scope_dir_name,
 )
 
@@ -128,96 +122,6 @@ class _IsolatedRootTestCase(unittest.TestCase):
         self.assertFalse(self.plugin_data("memory_person").exists())
 
 
-class StandaloneArchiveLookupTests(_IsolatedRootTestCase):
-    def test_missing_archive_and_memory_dirs_degrade_to_none(self) -> None:
-        self.assert_no_foreign_plugin_dirs()
-        self.assertEqual(message_roots(), [])
-        self.assertIsNone(archive_messages_root())
-        self.assertIsNone(memory_messages_root())
-        self.assertIsNone(archive_forward_records_root())
-        self.assertIsNone(lookup_recalled_message(TARGET_ID, SCOPE, now=NOW))
-        self.assertIsNone(
-            lookup_message_record((TARGET_ID, "other"), SCOPE, now=NOW)
-        )
-        # 查询本身也不应该替其它插件建目录。
-        self.assert_no_foreign_plugin_dirs()
-
-    def test_empty_or_corrupt_archive_and_memory_files_degrade(self) -> None:
-        archive_messages = self.plugin_data("message_archive") / "messages"
-        scope_dir = archive_messages / scope_dir_name(SCOPE)
-        scope_dir.mkdir(parents=True)
-        (scope_dir / f"{DAY}.jsonl").write_bytes(
-            b"\xff\xfe not json\n" + b"[]\n" + b"{broken\n"
-        )
-        memory_messages = (
-            self.plugin_data("memory_person") / "memory" / "messages"
-        )
-        memory_messages.mkdir(parents=True)
-        (memory_messages / "empty.jsonl").write_text("", encoding="utf-8")
-
-        self.assertEqual(archive_messages_root().resolve(), archive_messages.resolve())
-        self.assertEqual(
-            memory_messages_root().resolve(), memory_messages.resolve()
-        )
-        self.assertIsNone(lookup_recalled_message(TARGET_ID, SCOPE, now=NOW))
-        self.assertIsNone(lookup_message_record(TARGET_ID, SCOPE, now=NOW))
-
-    def test_corrupt_plugin_config_is_ignored(self) -> None:
-        config_dir = self.base / "data" / "config"
-        config_dir.mkdir(parents=True)
-        (config_dir / "message_archive_config.json").write_text(
-            "{broken json", encoding="utf-8"
-        )
-        (config_dir / "memory_person_config.json").write_bytes(b"\xff\xfe")
-        # 未安装插件（数据目录不存在）时，坏配置也只是回到独立模式。
-        self.assertIsNone(archive_messages_root())
-        self.assertIsNone(memory_messages_root())
-        self.assertIsNone(archive_forward_records_root())
-
-    def test_lookup_permission_error_returns_none(self) -> None:
-        scope_dir = (
-            self.plugin_data("message_archive") / "messages" / scope_dir_name(SCOPE)
-        )
-        scope_dir.mkdir(parents=True)
-        day_file = scope_dir / f"{DAY}.jsonl"
-        day_file.write_text(
-            json.dumps({"message_id": TARGET_ID, "text": "原文"}) + "\n",
-            encoding="utf-8",
-        )
-        real_open = Path.open
-
-        def guarded_open(path, *args, **kwargs):
-            if Path(path) == day_file:
-                raise PermissionError("denied")
-            return real_open(path, *args, **kwargs)
-
-        with unittest.mock.patch.object(Path, "open", guarded_open):
-            self.assertIsNone(lookup_recalled_message(TARGET_ID, SCOPE, now=NOW))
-
-    def test_legacy_memory_person_is_read_when_present(self) -> None:
-        legacy = self.plugin_data("memory_person") / "messages"
-        scope_dir = legacy / scope_dir_name(SCOPE)
-        scope_dir.mkdir(parents=True)
-        (scope_dir / f"{DAY}.jsonl").write_text(
-            json.dumps(
-                {
-                    "message_id": TARGET_ID,
-                    "sender_id": "wxid_zhangsan",
-                    "sender_name": "合成昵称",
-                    "text": "旧副本原文",
-                    "types": ["text"],
-                },
-                ensure_ascii=False,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        origin = lookup_recalled_message(TARGET_ID, SCOPE, now=NOW)
-        assert origin is not None
-        self.assertEqual(origin["recalled_text"], "旧副本原文")
-        self.assertEqual(origin["recalled_source"], "memory_person")
-
-
 class StandaloneForwardIndexTests(_IsolatedRootTestCase):
     def make_service(self) -> InboundMediaService:
         return InboundMediaService(
@@ -228,11 +132,10 @@ class StandaloneForwardIndexTests(_IsolatedRootTestCase):
         )
 
     def test_standalone_forward_index_uses_own_directory(self) -> None:
-        legacy_root = legacy_forward_records_root()
-        assert legacy_root is not None
+        own_root = forward_records_root()
+        assert own_root is not None
         service = self.make_service()
-        self.assertIsNone(archive_forward_records_root())
-        self.assertEqual(service.forward_index.root.resolve(), legacy_root.resolve())
+        self.assertEqual(service.forward_index.root.resolve(), own_root.resolve())
         self.assertEqual(service.forward_index.fallback_roots, [])
         self.assertTrue(
             service.forward_index.record(
@@ -243,18 +146,51 @@ class StandaloneForwardIndexTests(_IsolatedRootTestCase):
             )
         )
         self.assertTrue(
-            (legacy_root / f"{scope_dir_name(SCOPE)}.json").is_file()
+            (own_root / f"{scope_dir_name(SCOPE)}.json").is_file()
         )
         self.assert_no_foreign_plugin_dirs()
         hit = service.forward_index.lookup(["1019"], SCOPE)
         assert hit is not None
         self.assertIn("你好", hit.text)
 
+    def test_foreign_archive_dirs_exist_are_ignored(self) -> None:
+        foreign_index = self.plugin_data("message_archive") / "forward_records"
+        foreign_index.mkdir(parents=True)
+        foreign_file = foreign_index / f"{scope_dir_name(SCOPE)}.json"
+        foreign_file.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "scope": SCOPE,
+                    "entries": {
+                        "2019": {"message_id": "2019", "ids": ["2019"], "text": "旧归档索引"}
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        own_root = forward_records_root()
+        assert own_root is not None
+        service = self.make_service()
+        self.assertEqual(service.forward_index.root.resolve(), own_root.resolve())
+        self.assertEqual(service.forward_index.fallback_roots, [])
+        # 不会读取旧归档目录里的索引。
+        self.assertIsNone(service.forward_index.lookup(["2019"], SCOPE))
+        # 写入也只写自己的目录。
+        self.assertTrue(
+            service.forward_index.record(SCOPE, ["2019"], text="自身索引", images=[])
+        )
+        self.assertIn("旧归档索引", foreign_file.read_text(encoding="utf-8"))
+        own_file = own_root / f"{scope_dir_name(SCOPE)}.json"
+        self.assertTrue(own_file.is_file())
+        self.assertIn("自身索引", own_file.read_text(encoding="utf-8"))
+
     def test_corrupt_forward_index_degrades_and_is_rewritten(self) -> None:
-        legacy_root = legacy_forward_records_root()
-        assert legacy_root is not None
-        legacy_root.mkdir(parents=True)
-        bad = legacy_root / f"{scope_dir_name(SCOPE)}.json"
+        own_root = forward_records_root()
+        assert own_root is not None
+        own_root.mkdir(parents=True)
+        bad = own_root / f"{scope_dir_name(SCOPE)}.json"
         bad.write_text("{not json", encoding="utf-8")
         service = self.make_service()
         self.assertIsNone(service.forward_index.lookup(["2019"], SCOPE))
@@ -282,26 +218,30 @@ class StandaloneForwardIndexTests(_IsolatedRootTestCase):
         self.assertIn("你好", forward.message_str)
         self.assert_no_foreign_plugin_dirs()
 
-        with unittest.mock.patch(
-            "plugins.wechat_golem.golem_inbound_media.lookup_message_record"
-        ) as archive_lookup:
-            quote = self.build_quote(service)
-        archive_lookup.assert_not_called()
+        quote = self.build_quote(service)
         assert quote is not None
         self.assertIn("- [甲 19:55] 你好", quote.quoted_text)
         self.assert_no_foreign_plugin_dirs()
 
-    def test_quote_forward_with_corrupt_archive_keeps_placeholder(self) -> None:
-        # 归档目录存在但文件损坏、自身索引又没有记录时，引用仍正常降级。
+    def test_quote_forward_ignores_other_plugin_archive_and_keeps_placeholder(self) -> None:
+        # 其它插件目录里即使有可读记录，引用也不读取，保持占位。
         scope_dir = (
             self.plugin_data("message_archive") / "messages" / scope_dir_name(SCOPE)
         )
         scope_dir.mkdir(parents=True)
-        (scope_dir / f"{DAY}.jsonl").write_text("{broken\n", encoding="utf-8")
+        (scope_dir / f"{DAY}.jsonl").write_text(
+            json.dumps(
+                {"message_id": "2019", "text": "外部插件原文"},
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
         service = self.make_service()
         quote = self.build_quote(service)
         assert quote is not None
         self.assertIn("聊天记录", quote.quoted_text)
+        self.assertNotIn("外部插件原文", quote.quoted_text)
 
     def build_forward(self, service: InboundMediaService):
         item = (
@@ -396,11 +336,11 @@ class StandaloneAdapterCoreTests(_IsolatedRootTestCase):
 
     def test_adapter_init_and_core_text_receive_send_without_archive(self) -> None:
         adapter, queue = self.make_adapter()
-        legacy_root = legacy_forward_records_root()
-        assert legacy_root is not None
+        own_root = forward_records_root()
+        assert own_root is not None
         self.assertEqual(
             adapter.inbound_media.forward_index.root.resolve(),
-            legacy_root.resolve(),
+            own_root.resolve(),
         )
         self.assert_no_foreign_plugin_dirs()
 

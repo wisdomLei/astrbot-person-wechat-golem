@@ -41,7 +41,6 @@ from .golem_host import (
     build_recall_message,
     parse_revoke_notice,
     resolve_host_config,
-    unified_msg_origin_for_recall,
 )
 from .golem_inbound_media import (
     DEFAULT_CACHE_MAX_BYTES,
@@ -66,7 +65,6 @@ from .golem_members import (
 )
 from .golem_mention import rewrite_chain_mentions
 from .golem_outbound_media import plan_outbound, send_outbound_plan
-from .golem_recall import lookup_recalled_message, record_recall_notice
 
 DEFAULT_GROUP_CACHE_TTL_S = DEFAULT_GROUP_INFO_CACHE_TTL_S
 MAX_RECEIPTS = 2_000
@@ -505,54 +503,23 @@ class GolemPlatformAdapter(Platform):
             _raw_shape(raw),
         )
 
-    def _recall_scope(self, notice) -> str:
-        return unified_msg_origin_for_recall(
-            notice,
-            platform_id=self.meta().id,
-            account_id=self._self_wxid,
-            self_id=self.meta().id,
-        )
-
-    def _lookup_recall_origin(
-        self,
-        notice,
-        *,
-        scope: str | None = None,
-    ) -> dict[str, str] | None:
-        """按撤回目标 ID 去 message_archive 归档反查原文（回退旧 memory_person 副本）。"""
-        resolved_scope = scope if scope is not None else self._recall_scope(notice)
-        try:
-            return lookup_recalled_message(notice.target_message_id, resolved_scope)
-        except Exception as exc:  # noqa: BLE001 - 反查失败不能影响撤回事件
-            logger.warning(
-                "wechat_golem(%s): recall origin lookup failed target=%s: %s",
-                self.meta().id,
-                notice.target_message_id,
-                exc,
-            )
-            return None
-
     def _commit_recall_notice(self, notice, *, group_name: str = "") -> None:
-        """把入站撤回通知提交成 AstrBot 事件（空消息链 + golem_event 标记）。"""
+        """把入站撤回通知提交成事件（空消息链 + archive_event / golem_event 标记）。"""
         if notice.is_group:
             resolved_name = notice.room_name or group_name
             if resolved_name:
                 self._remember_group_name(notice.room_id, resolved_name)
-        scope = self._recall_scope(notice)
-        origin = self._lookup_recall_origin(notice, scope=scope)
         message = build_recall_message(
             notice,
             self_id=self.meta().id,
             account_id=self._self_wxid,
             group_name=group_name or self._cached_group_name(notice.room_id),
-            origin=origin,
         )
         logger.info(
-            "wechat_golem(%s): inbound recall target=%s hit=%s source=%s",
+            "wechat_golem(%s): inbound recall target=%s operator=%s",
             self.meta().id,
             notice.target_message_id,
-            origin is not None,
-            (origin or {}).get("recalled_source", "miss"),
+            notice.sender_id,
         )
         if message is None:
             logger.debug(
@@ -560,21 +527,6 @@ class GolemPlatformAdapter(Platform):
                 self.meta().id,
             )
             return
-        marker = (message.raw_message or {}).get("golem_event")
-        if isinstance(marker, dict):
-            try:
-                record_recall_notice(
-                    scope,
-                    marker,
-                    timestamp=message.timestamp,
-                )
-            except Exception as exc:  # noqa: BLE001 - 上下文缓存失败不能丢事件
-                logger.warning(
-                    "wechat_golem(%s): recall context record failed target=%s: %s",
-                    self.meta().id,
-                    notice.target_message_id,
-                    exc,
-                )
         logger.debug(
             "wechat_golem(%s): inbound recall session=%s target=%s operator=%s",
             self.meta().id,
