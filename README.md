@@ -36,7 +36,7 @@
 | --- | --- | --- |
 | 核心消息收发、群名片优先、`[@名字]` 真实 @、合并转发、引用、拍一拍、撤回事件投递 | ✅ 完全可用 | 不变 |
 | 入站撤回事件 | ✅ 正常送达；空消息链事件，`raw_message["archive_event"]` 含 `kind=recall`、`target_message_id`、操作者/作者、提示文本等平台中立字段（同时保留 `golem_event` 兼容字段）；`recalled_*` 为空、`recalled_source=miss`；适配器只提供事件与数据，不向 LLM 注入任何撤回提示词 | 归档按标准事件落盘；归档插件自行根据 `archive_event` 生成近期撤回提示并注册 `archive_get_message`，AI 可据此查询原文/附件/图片 |
-| 引用合并转发时按自身索引回查正文/图片 | ✅ 正常；转发索引永远写适配器自己的 `data/plugin_data/wechat_golem/forward_records/<hex(scope)>.json`（有界 7 天缓存） | 不变；适配器不会读取归档里的任何旧转发索引 |
+| 引用合并转发时按自身索引回查正文/图片 | ✅ 正常；转发索引永远写适配器自己的 `data/plugin_data/wechat_golem/forward_records/<hex(scope)>.json`（有界 7 天缓存；过期/未命中时给出明确提示） | 不变；适配器不会读取归档里的任何旧转发索引 |
 | 其它历史消息/撤回原文/原图查询 | 不做；普通引用仍直接来自 `refermsg` 副本 | 由归档插件注册的 AI 工具 `archive_search_messages` / `archive_get_message` / `archive_recent_messages` 提供（默认仅当前会话，跨会话需归档插件管理员配置开启） |
 
 ### 数据目录
@@ -70,7 +70,7 @@ README 调整数据目录/保留天数。本适配器自身只保留 7 天有界
 | 语音转写 | ✅ 已支持（可关） | 入站语音调用 `POST /api/message/transcribe/voice`，成功时保留 `Record` 并追加文字；与 `download_voice` 可独立组合，见下文策略 |
 | 视频 | ✅ 已支持（可关下载） | 入站 `type=43` → `Video`；`download_video=false` 时只保留 `[视频]`；出站 `POST /api/message/video` |
 | 文件 | ✅ 已支持（可关下载） | 入站 appmsg 文件 → `File`；`download_files=false` 时只保留 `[文件] 名称`；出站 `POST /api/message/file` |
-| 引用 | ✅ 已支持 | 入站 `<refermsg>` → `Reply`（外围 XML 损坏时也能从原文恢复 `refermsg`）；被引用的图片/语音/文件按同一套 `MediaSpec` 下载后挂进 `Reply.chain`，并在消息上标记 `quoted_media_kind/state`；引用「合并转发」且引用副本为空/退化时按 `svrid`/`newid`/`new_id` 回查插件自己的转发索引，补全正文并把记录里的图片挂进 `Reply.chain`（索引未命中时保留占位，不读其它插件目录）；`on_llm_request` 兜底把转发正文与 `[图片]` 占位注入当前请求且不重复；出站 `Reply` → `POST /api/message/quote` |
+| 引用 | ✅ 已支持 | 入站 `<refermsg>` → `Reply`（外围 XML 损坏时也能从原文恢复 `refermsg`）；被引用的图片/语音/文件按同一套 `MediaSpec` 下载后挂进 `Reply.chain`，并在消息上标记 `quoted_media_kind/state` 与全部候选消息 ID（`quoted_message_ids`，来自 `svrid`/`newid`/`new_id`，过滤 `"0"`）；引用副本只有缩略图字段（`cdnthumburl` + `cdnthumbaeskey`）时用缩略图自己的 key 下载；引用「合并转发」且引用副本为空/退化时按 `svrid`/`newid`/`new_id` 回查插件自己的转发索引，补全正文并把记录里的图片挂进 `Reply.chain`（索引未命中时保留标题并给出“已过期/无法展开”的明确提示，不读其它插件目录）；`on_llm_request` 兜底把转发正文与 `[图片]` 占位注入当前请求且不重复；出站 `Reply` → `POST /api/message/quote` |
 | @ | ✅ 已支持 | 入站 `source/atuserlist` → `At`；出站群聊 `At` → `remind` + 正文 `@昵称`；群聊 AI 用 `[@名字]` 标记真实 @ 成员（见下文）；`@所有人`/`AtAll` 未单独支持 |
 | 拍一拍 | ⚠️ 部分 | 出站 `Poke` → `POST /api/message/pat`；入站没有可靠的拍一拍事件 |
 | 撤回（出站） | ✅ 已支持 | 仅限本适配器发出且保存过回执的消息 |
@@ -209,15 +209,21 @@ if notice:
   索引按 scope 分文件，保留 **7 天**、每个会话最多 **200** 条、单文件最多
   **2 MiB**，只存文本和 `cdndataurl`/`cdndatakey` 等下载标识（以及下载成功后
   的本地路径），不存原始 XML。损坏的索引文件按空索引处理并在下次写入时覆盖。
+* **保留期评估**：索引已按 scope 落盘为 JSON（`forward_records/<hex(scope)>.json`），
+  重启不丢；当前默认保留 7 天、每会话 200 条、2 MiB，是偏保守的上限。延长保留期
+  实现上只需改 `FORWARD_INDEX_TTL_S`（或新增配置项、默认仍为 168 小时），落盘持久化
+  已是现状、无需额外改造；考虑到隐私与磁盘占用、且引用通常发生在转发后数分钟内，
+  本次保持 7 天不变，仅把“过期/查不到”从模糊占位改为明确提示。
 * 读取时只查上述自己的索引；其它插件目录里的旧索引会被忽略（有 7 天 TTL，过期自动失效）。
 * 取 `refermsg` 的 `svrid` / `newid` / `new_id` 作为候选 ID，查上面的索引；
   命中后替换引用正文，并把图片 Spec 追加进 `QuoteInfo.media`，随后由
   `_materialize_quote_media` 下载（优先复用已落盘的本地文件）后挂进
   `Reply.chain`。模型看到的 `<Quoted Message>` 里既有转发正文，也有记录里的图片。
 * 索引未命中时（例如本功能上线前收到的转发、索引过期或损坏）保留 `[聊天记录] 标题`
-  占位并静默降级，不读取其它插件归档。若同时装有 `message_archive`，AI 可在需要时用
-  `archive_search_messages` / `archive_get_message` 查询归档里保存的转发文本（但本适配器
-  不会自动改写成引用块，图片仍只能靠自身索引回查）。
+  并追加**明确提示**：命中过期条目时为 `（转发内容已过期，无法展开）`，完全查不到时
+  为 `（转发内容无法展开）`，不再只是模糊占位；同样不读取其它插件归档。若同时装有
+  `message_archive`，AI 可在需要时用 `archive_search_messages` / `archive_get_message`
+  查询归档里保存的转发文本（但本适配器不会自动改写成引用块，图片仍只能靠自身索引回查）。
 * 识别引用转发卡片时兼容以下失真形态：`refermsg/content` 为空或退化成
   `[应用消息]`/纯文本占位、副本只有标题/`<des>` 预览且 `<recorditem>` 为空或
   `<datalist count="0"/>`、外围 appmsg XML 因未转义字符解析失败（仍从原文正则
@@ -301,17 +307,20 @@ await event.platform.revoke_message(receiver, mid)   # 指定会话
   成功缓存 600 秒，失败或成员表为空 60 秒后重试。
 * 入站消息只同步读缓存，缓存缺失或过期时在后台预热刷新，**首条消息不阻塞**；
   预热完成前照常用原名字投递，后续消息使用群名片。`get_group` 拉取过的资料会直接复用。
-* 重名成员按成员表精确匹配；目录为空或未就绪时完全保持旧行为。
+* 重名成员按成员表精确匹配；目录为空或未就绪时完全保持旧行为。重名只在 @ 名单里
+  通过后缀区分（见下节），发送者显示名仍是各自的群名片/昵称，不会互相覆盖。
 
 ### `[@名字]` 转真实 @
 
 * `on_llm_request` 只对 `wechat_golem` 群聊事件注入
   `<wechat_group_member_directory>...</wechat_group_member_directory>` 成员目录提示；
   私聊和其他平台不注入，已有同标记时不重复注入。
-* 名单只列出可唯一解析的显示名（群名片优先，其次昵称），重名成员不列出；
+* 名单列出所有有显示名的成员（群名片优先，其次昵称），**重名成员追加可区分后缀后仍列出**：
+  username 尾部有数字时用 `名字（尾号xxxx）`，否则用 `名字（1）`、`名字（2）` 序号；
+  sender id（username）不变，改写时把带后缀的标签精确映射回对应成员。
   最多 80 位、整块最多 1500 字符，超限时截断并注明未列出人数。
 * 提示词约定模型想 @ 某人时在正文写 `[@名字]`，名字必须来自名单；
-  名单外、重名或 `@所有人` 不使用 @ 标记。
+  名单外、真正的歧义名或 `@所有人` 不使用 @ 标记，重名成员请照抄带后缀的完整名字。
 * `on_decorating_result` 在发送前把 `Plain` 里的 `[@名字]` 改写为
   `Plain + At(qq=username, name=显示名) + Plain`；匹配群名片或昵称均可，
   经昵称命中时正文显示仍用该成员群名片（没有则昵称）。名单外或歧义名字原样保留纯文本。
@@ -440,7 +449,7 @@ C:\path\to\AstrBot\.venv\Scripts\python.exe -m pip install -r requirements.txt
 | 日志 `wechat is not logged in yet` / 收不到入站消息 | Core 对应微信账号未登录或已掉线，按 Golem Core 文档重新登录并确认 `GET /api/login/status` 状态 |
 | 消息发出去了但机器人不回复 | 适配器只负责收发；检查 AstrBot 的唤醒前缀、@ 唤醒、模型/provider 配置和插件启用状态 |
 | 撤回通知能看到，但没有撤回原文 | 预期行为：适配器只投递事件与 `archive_event` 数据、不读取归档，`recalled_source=miss`；AI 提示词由人格或归档插件负责。安装并启用 [`message_archive`](https://github.com/wisdomLei/astrbot-person-memory) 0.3.0+ 且采集到该消息后，归档插件会注入平台中立的近期撤回提示并注册 `archive_get_message` 供 AI 查询原文/原图 |
-| 引用合并转发只能看到 `[聊天记录] 标题` | 该转发入站时未写入自身 `forward_records` 索引（例如索引过期超过 7 天、功能上线前收到、关闭了 `forward_record_render`、或旧版本写在归档目录而新版忽略）；可让 AI 用 `archive_search_messages` 查归档里的转发文本（图片仍只能靠自身索引） |
+| 引用合并转发只能看到 `[聊天记录] 标题`（或带“已过期/无法展开”提示） | 该转发入站时未写入自身 `forward_records` 索引（例如索引过期超过 7 天、功能上线前收到、关闭了 `forward_record_render`、或旧版本写在归档目录而新版忽略）。现在过期会明确提示“转发内容已过期，无法展开”，查不到会提示“转发内容无法展开”，不再静默；可让 AI 用 `archive_search_messages` 查归档里的转发文本（图片仍只能靠自身索引） |
 | 群名片或 `[@名字]` 名单不更新 | 群资料/成员缓存默认 600 秒（`group_profile_cache_ttl_s`）；等待缓存过期重试或重启/重载，或确认 Core 能返回群成员资料 |
 | 日志里看到 `forward index write failed ...`（WARN） | 适配器自己的 `data/plugin_data/wechat_golem/forward_records/` 不可写（权限/只读/路径被占用）；修复该目录权限即可，单条消息投递不受影响 |
 
@@ -485,8 +494,9 @@ C:\path\to\AstrBot\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
 - 群 @ 出站时只有在 `At` 组件自带 `name`（或能按成员目录补出显示名）时才会在正文拼
   `@昵称`；没有 name 时只发 `remind`（宁可少拼，也不拼错名字）。
-- 群聊 AI 规则：`@所有人`/`AtAll` 不支持；重名成员不进入目录也不会被 @；名单外或歧义
-  `[@名字]` 原样当文本发送；目录最多列出 80 位成员 / 1500 字符。成员目录后台预热完成前
+- 群聊 AI 规则：`@所有人`/`AtAll` 不支持；重名成员在目录里带后缀（如 `名字（尾号xxxx）`
+  或 `名字（1）`），需要 @ 时照抄带后缀的完整名字；真正的歧义名或名单外名字原样当文本发送；
+  目录最多列出 80 位成员 / 1500 字符。成员目录后台预热完成前
   第一条群消息仍可能显示原始昵称；群名片修改后最多等缓存 TTL（默认 600 秒）刷新。
 - 含真实 `At` 的回复不会触发 AstrBot 自带的 `reply_with_quote` 自动引用；链里已有
   `Reply` 时引用与 @ 都正常工作。
@@ -509,8 +519,11 @@ C:\path\to\AstrBot\.venv\Scripts\python.exe -m pip install -r requirements.txt
 - 微信 4.x 发文件时会先推一条 `type=74` 的 appmsg 文件上传通知（只有
   `fileuploadtoken`/`totallen`，没有 `cdnattachurl`/`aeskey`），紧接着才是
   真正的 `type=6` 文件卡片。适配器直接丢弃 74 通知，避免同一文件出现两条事件。
-- 过滤自己消息依赖启动时的 `GET /api/login/status` 探测（日志 `account=...`）。探测完成前的
-  极短窗口内，自己发出的消息可能被当成入站消息处理。
+- 过滤自己消息依赖启动时的 `GET /api/login/status` 探测（日志 `account=...`）。为覆盖探测
+  完成前的窗口，适配器在启动后到探测完成前先把入站消息按原顺序缓存（不立即投递），探测
+  成功后补投：命中自身 wxid 或本适配器发送回执的消息作为自己的回显丢弃，其余照常投递。
+  若探测在 15 秒宽限内仍未完成、或缓存超过 500 条，会把缓存消息全部放行——宁可偶发一条
+  自己的回显，也不漏掉真实入站消息。
 
 ## 自测 / 单测
 
@@ -521,8 +534,10 @@ C:\path\to\AstrBot\.venv\Scripts\python.exe -m pip install -r requirements.txt
 平台中立 `archive_event` 字段、适配器不注入撤回提示词也不创建其它插件目录、
 合并转发展开与记录图片下载、文本/图片转发索引与引用合并转发正文回查、兜底注入 LLM 请求、
 单独安装时核心收发与降级（忽略其它插件目录里的旧索引、不创建其它插件目录、写入失败不抛错）、
-群名片优先与成员目录、
-`[@名字]` 改写（歧义/名单外/分段回复/`Reply`）、出站撤回/拍一拍、配置 schema 解析等。
+群名片优先与成员目录、重名成员唯一化（带后缀仍可精确 @ 回正确 sender id）、
+`[@名字]` 改写（歧义/名单外/分段回复/`Reply`）、转发索引过期/缺失的明确提示、
+启动窗口内自消息兜底（缓存→探测后丢弃回显/补投、超时与溢出放行不漏消息）、
+出站撤回/拍一拍、配置 schema 解析等。
 
 在 AstrBot 插件布局（`plugins/wechat_golem/`）或公开适配器仓库根目录（根目录即插件目录）
 都可以跑单测，测试引导会自动处理两种布局：

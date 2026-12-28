@@ -84,6 +84,14 @@ _DEFAULT_NAMES = {
 }
 
 _REFER_ID_KINDS = ("image", "video")
+"""无文字引用时可将 refer_id 挂到图片/视频上。
+
+golem-core 1.0.4 起 /api/message/quote 要求完整 refer 对象；图片/视频
+（multipart 上传）接口目前只传 refer_id：未确认 Core 是否在
+/api/message/image 与 /api/message/video 上同样校验 refer 对象。若确认
+需要，应在 ``_send_image`` / ``_send_video`` 里以 Core 约定的字段补上
+``segment.refer``（plan_outbound 目前只给媒体段填 refer_id）。
+"""
 
 
 class OutboundMediaError(Exception):
@@ -112,6 +120,8 @@ class OutboundSegment:
     media: MediaRef | None = None
     thumb: MediaRef | None = None
     refer_id: int = 0
+    refer: dict[str, Any] | None = None
+    """golem-core 1.0.4 起引用接口要求的完整 refer 对象（可选）。"""
     name: str = ""
 
 
@@ -177,6 +187,7 @@ def plan_outbound(
     is_group: bool,
     self_id: str = "",
     self_wxid: str = "",
+    refer_lookup: Callable[[int], dict[str, Any] | None] | None = None,
 ) -> OutboundPlan:
     """把消息链拆成确定顺序的发送段。
 
@@ -338,6 +349,7 @@ def plan_outbound(
                 text=text,
                 mentions=tuple(mentions),
                 refer_id=quote_id,
+                refer=refer_lookup(quote_id) if refer_lookup else None,
             )
             text = ""
         else:
@@ -718,11 +730,14 @@ async def _send_image(
     receiver: str,
     segment: OutboundSegment,
 ) -> GolemReceipt:
-    media = resolve_media(
+    media = await asyncio.to_thread(
+        resolve_media,
         segment.media or MediaRef(),
         kind="image",
         max_bytes=IMAGE_MAX_BYTES,
     )
+    # 引用媒体目前只带 refer_id（见 _REFER_ID_KINDS 注释：Core 1.0.4 是否在
+    # 图片/视频接口校验 refer 对象尚未确认）。
     fields = _as_fields(receiver=receiver, refer_id=segment.refer_id or None)
     if media.kind == "url":
         fields["url"] = media.url
@@ -749,12 +764,14 @@ async def _send_voice(
     receiver: str,
     segment: OutboundSegment,
 ) -> GolemReceipt:
-    media = resolve_media(
+    media = await asyncio.to_thread(
+        resolve_media,
         segment.media or MediaRef(),
         kind="voice",
         max_bytes=MEDIA_MAX_BYTES,
     )
-    voice_format, duration = _voice_params(media)
+    # 语音时长解析是纯 Python 逐帧扫描，放到线程里避免阻塞事件循环。
+    voice_format, duration = await asyncio.to_thread(_voice_params, media)
     fields = _as_fields(
         receiver=receiver,
         duration=duration,
@@ -785,11 +802,13 @@ async def _send_video(
     receiver: str,
     segment: OutboundSegment,
 ) -> GolemReceipt:
-    media = resolve_media(
+    media = await asyncio.to_thread(
+        resolve_media,
         segment.media or MediaRef(),
         kind="video",
         max_bytes=MEDIA_MAX_BYTES,
     )
+    # 同 _send_image：引用视频目前只带 refer_id，refer 对象支持待 Core 确认。
     fields = _as_fields(receiver=receiver, refer_id=segment.refer_id or None)
     files: list[MultipartFile] = []
     if media.kind == "url":
@@ -805,7 +824,8 @@ async def _send_video(
         )
 
     if segment.thumb is not None:
-        thumb = resolve_media(
+        thumb = await asyncio.to_thread(
+            resolve_media,
             segment.thumb,
             kind="image",
             max_bytes=IMAGE_MAX_BYTES,
@@ -835,7 +855,8 @@ async def _send_file(
     receiver: str,
     segment: OutboundSegment,
 ) -> GolemReceipt:
-    media = resolve_media(
+    media = await asyncio.to_thread(
+        resolve_media,
         segment.media or MediaRef(),
         kind="file",
         max_bytes=MEDIA_MAX_BYTES,
@@ -869,15 +890,38 @@ async def _send_segment(
 ) -> GolemReceipt:
     if segment.kind == "quote":
         # 引用接口没有 remind 字段；群聊 @ 只能体现在正文的 "@昵称" 里。
-        return await client.send_json_message(
-            "/api/message/quote",
-            {
-                "receiver": receiver,
-                "content": segment.text,
-                "refer_id": segment.refer_id,
-            },
-            timeout=MEDIA_SEND_TIMEOUT,
-        )
+        # golem-core 1.0.4 起 /api/message/quote 要求完整的 refer 对象
+        # （type/new_id/from_user/chat_user/content/create_time），同时保留
+        # refer_id 以兼容旧版本 Core。
+        payload: dict[str, Any] = {
+            "receiver": receiver,
+            "content": segment.text,
+            "refer_id": segment.refer_id,
+        }
+        if segment.refer:
+            payload["refer"] = segment.refer
+        try:
+            return await client.send_json_message(
+                "/api/message/quote",
+                payload,
+                timeout=MEDIA_SEND_TIMEOUT,
+            )
+        except GolemNotLoggedInError:
+            raise
+        except GolemAPIError as exc:
+            # 构造不出完整 refer 或 Core 仍拒绝时，退回纯文本，保证消息送达
+            # （丢失引用气泡，但群聊/私聊内容照常发出）。
+            logger.warning(
+                "wechat_golem: quote rejected, falling back to plain text "
+                "(receiver=%s): %s",
+                receiver,
+                exc,
+            )
+            return await client.send_text(
+                receiver,
+                segment.text,
+                segment.mentions,
+            )
     if segment.kind == "text":
         return await client.send_text(receiver, segment.text, segment.mentions)
     if segment.kind == "image":

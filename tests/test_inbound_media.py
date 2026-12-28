@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import unittest.mock
@@ -991,6 +992,111 @@ class QuotedImageTests(MediaTestCase):
         self.assertEqual(message.quoted_media_kind, "image")
         self.assertEqual(message.quoted_media_state, "skipped")
 
+    def test_quoted_image_thumbnail_only_uses_thumbnail_key(self) -> None:
+        # 引用副本只带缩略图字段（cdnthumburl + cdnthumbaeskey）但仍带原图
+        # aeskey：必须用缩略图自己的 key，不能拿原图 aeskey 去解缩略图。
+        thumb_id = "cd" * 20
+        thumb_key = "1b" * 16
+        big_key = "0a" * 16
+        raw = {
+            "id": 30,
+            "new_id": 31,
+            "type": 49,
+            "room_id": "123@chatroom",
+            "room_name": "测试群",
+            "content": {
+                "value": (
+                    "wxid_sender:\n<msg><appmsg><title>引用</title><type>57</type>"
+                    "<refermsg><type>3</type><svrid>555</svrid><newid>666</newid>"
+                    "<chatusr>wxid_other</chatusr><displayname>甲</displayname>"
+                    "<content>&lt;msg&gt;&lt;img "
+                    f'aeskey="{big_key}" encryver="1" '
+                    f'cdnthumbaeskey="{thumb_key}" cdnthumburl="{thumb_id}" '
+                    'length="4096" cdnthumblength="512"/&gt;&lt;/msg&gt;</content>'
+                    "</refermsg></appmsg></msg>"
+                )
+            },
+            "sender": {"value": "wxid_sender"},
+            "receiver": {"value": "wxid_bot"},
+        }
+        inbound = parse_inbound(raw)
+        assert inbound is not None
+        parsed = parse_rich_inbound(inbound, self_id="astrbot", self_wxid="wxid_bot")
+        assert parsed.quote is not None
+        spec = parsed.quote.media[0]
+        self.assertEqual(spec.file_id, thumb_id)
+        self.assertEqual(spec.key, thumb_key)
+        self.assertEqual(spec.alt_file_id, "")
+        self.assertEqual(spec.alt_key, "")
+
+        client = FakeClient(cdn_payloads={thumb_id: PNG})
+        message = asyncio.run(
+            build_rich_message(
+                inbound,
+                self_id="astrbot",
+                self_wxid="wxid_bot",
+                media=self.service(client),
+            )
+        )
+        assert message is not None
+        reply = message.message[0]
+        self.assertIsInstance(reply, Reply)
+        self.assertTrue(any(isinstance(item, Image) for item in reply.chain))
+        self.assertEqual(message.quoted_media_state, "fetched")
+        self.assertEqual(
+            client.calls[0],
+            ("cdn", ("image", thumb_id, thumb_key), {"name": ""}),
+        )
+
+    def test_quoted_image_exposes_all_candidate_ids(self) -> None:
+        message = self.build("appmsg_refermsg_image.json", FakeClient(payloads={"emoji": PNG}))
+        assert message is not None
+        self.assertEqual(
+            message.quoted_message_ids,
+            ["3333333333333333333", "4444444444444444444"],
+        )
+
+    def test_quoted_image_skips_zero_svrid_for_message_id(self) -> None:
+        raw = {
+            "id": 32,
+            "new_id": 33,
+            "type": 49,
+            "room_id": "123@chatroom",
+            "room_name": "测试群",
+            "content": {
+                "value": (
+                    "wxid_sender:\n<msg><appmsg><title>引用</title><type>57</type>"
+                    "<refermsg><type>3</type><svrid>0</svrid><newid>777</newid>"
+                    "<chatusr>wxid_other</chatusr><displayname>甲</displayname>"
+                    "<content>&lt;msg&gt;&lt;img cdnbigimgurl=\"https://cdn.example.com/q.jpg\""
+                    " aeskey=\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\""
+                    " length=\"4096\"/&gt;&lt;/msg&gt;</content>"
+                    "</refermsg></appmsg></msg>"
+                )
+            },
+            "sender": {"value": "wxid_sender"},
+            "receiver": {"value": "wxid_bot"},
+        }
+        message = self.build_raw_for_test(raw)
+        assert message is not None
+        reply = message.message[0]
+        self.assertIsInstance(reply, Reply)
+        self.assertEqual(str(reply.id), "777")
+        self.assertEqual(message.quoted_message_ids, ["777"])
+        self.assertEqual(message.reply_to["matched_message_id"], "777")
+
+    def build_raw_for_test(self, raw: dict):
+        inbound = parse_inbound(raw)
+        assert inbound is not None
+        return asyncio.run(
+            build_rich_message(
+                inbound,
+                self_id="astrbot",
+                self_wxid="wxid_bot",
+                media=self.service(FakeClient(payloads={"emoji": PNG})),
+            )
+        )
+
     def test_quoted_text_reports_kind_without_media(self) -> None:
         message = self.build("appmsg_refermsg.json", FakeClient())
         assert message is not None
@@ -1159,15 +1265,37 @@ class QuotedForwardLookupTests(MediaTestCase):
         assert message is not None
         self.assertEqual(message.quoted_text, self.FULL_FORWARD_TEXT)
 
-    def test_quoted_forward_index_miss_keeps_placeholder(self) -> None:
+    def test_quoted_forward_index_miss_gives_explicit_notice(self) -> None:
         message = self.build_raw(self.quoted_forward_raw())
         assert message is not None
         reply = message.message[0]
         self.assertIsInstance(reply, Reply)
-        self.assertEqual(reply.message_str, "[聊天记录] 群聊的聊天记录")
-        self.assertEqual(message.quoted_text, "[聊天记录] 群聊的聊天记录")
+        self.assertEqual(
+            reply.message_str,
+            "[聊天记录] 群聊的聊天记录（转发内容无法展开）",
+        )
+        self.assertEqual(message.quoted_text, reply.message_str)
 
-    def test_quoted_forward_corrupt_own_index_keeps_placeholder(self) -> None:
+    def test_quoted_forward_expired_index_gives_expired_notice(self) -> None:
+        # 索引里存在记录但已超过 7 天保留期：提示“已过期”而非模糊占位。
+        stale = time.time() - 8 * 24 * 3600
+        self.assertTrue(
+            self.service(FakeClient()).forward_index.record(
+                self.SCOPE,
+                ["555", "666"],
+                text=self.FULL_FORWARD_TEXT,
+                images=[],
+                timestamp=stale,
+            )
+        )
+        message = self.build_raw(self.quoted_forward_raw())
+        assert message is not None
+        self.assertEqual(
+            message.quoted_text,
+            "[聊天记录] 群聊的聊天记录（转发内容已过期，无法展开）",
+        )
+
+    def test_quoted_forward_corrupt_own_index_gives_notice(self) -> None:
         index_dir = self.root / "forward_records"
         index_dir.mkdir(parents=True, exist_ok=True)
         (index_dir / f"{self.SCOPE.encode('utf-8').hex()}.json").write_text(
@@ -1175,7 +1303,10 @@ class QuotedForwardLookupTests(MediaTestCase):
         )
         message = self.build_raw(self.quoted_forward_raw())
         assert message is not None
-        self.assertEqual(message.quoted_text, "[聊天记录] 群聊的聊天记录")
+        self.assertEqual(
+            message.quoted_text,
+            "[聊天记录] 群聊的聊天记录（转发内容无法展开）",
+        )
 
     def test_quoted_forward_render_switch_off_keeps_placeholder(self) -> None:
         self.seed_index(("555", "666"))
@@ -1424,6 +1555,46 @@ class CleanupTests(MediaTestCase):
             sum(p.stat().st_size for p in self.root.rglob("*") if p.is_file()),
             10,
         )
+
+
+class SavePruneTests(MediaTestCase):
+    def test_save_only_forces_prune_when_over_limit(self) -> None:
+        service = InboundMediaService(
+            FakeClient(),
+            adapter_id="test",
+            root=self.root,
+            cache_max_bytes=4,
+            cache_ttl_s=0,
+        )
+        calls: list[bool] = []
+        service.prune = lambda *, force=False: calls.append(force)  # type: ignore[method-assign]
+        service._save("images", b"1234", name_hint="a.png", fallback_ext=".png")
+        service._save("images", b"x", name_hint="b.png", fallback_ext=".png")
+        self.assertEqual(calls, [False, True])
+
+    def test_save_and_prune_run_in_worker_thread_when_materializing(self) -> None:
+        service = self.service(FakeClient(payloads={"image": PNG}))
+        main_ident = threading.get_ident()
+        seen: list[int] = []
+        real_save = service._save
+
+        def spy(*args, **kwargs):
+            seen.append(threading.get_ident())
+            return real_save(*args, **kwargs)
+
+        service._save = spy  # type: ignore[method-assign]
+        queue: asyncio.Queue = asyncio.Queue()
+        adapter = GolemPlatformAdapter(
+            {"id": "test_adapter", "base_url": "http://127.0.0.1:1", "token": ""},
+            {},
+            queue,
+        )
+        adapter._self_wxid = "wxid_bot"
+        adapter.inbound_media = service
+        asyncio.run(adapter._handle_inbound(load_fixture("image_message.json")))
+        self.assertEqual(queue.qsize(), 1)
+        self.assertTrue(seen)
+        self.assertTrue(all(ident != main_ident for ident in seen))
 
 
 class CacheEvictionOrderTests(MediaTestCase):

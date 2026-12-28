@@ -54,6 +54,7 @@ from .golem_inbound_media import (
 from .golem_mapper import (
     TEXT_MESSAGE_TYPE,
     build_astrbot_message,
+    inbound_room_hint,
     parse_inbound,
     unwrap_string,
 )
@@ -66,8 +67,19 @@ from .golem_members import (
 from .golem_mention import rewrite_chain_mentions
 from .golem_outbound_media import plan_outbound, send_outbound_plan
 
+# 区分「调用方未提供已解析入站结果」与「已解析结果为 None（非消息）」的哨兵。
+_INBOUND_UNSET = object()
+
 DEFAULT_GROUP_CACHE_TTL_S = DEFAULT_GROUP_INFO_CACHE_TTL_S
 MAX_RECEIPTS = 2_000
+MAX_INBOUND_REFS = 1_000
+
+DEFAULT_STARTUP_PROBE_GRACE_S = 15.0
+ACCOUNT_PROBE_INTERVAL_S = 60.0
+"""启动阶段自消息探测的宽限时间：超过后即使还没拿到自身 wxid 也放行缓存消息。"""
+
+MAX_STARTUP_BUFFER = 500
+"""启动窗口内最多缓存的入站消息条数；超过时提前放行，避免积压/丢消息。"""
 
 WECHAT_GOLEM_CONFIG_METADATA: dict[str, dict[str, Any]] = {
     "base_url": {
@@ -285,9 +297,25 @@ class GolemPlatformAdapter(Platform):
         self._account_task: asyncio.Task | None = None
         self._self_wxid = ""
         self._receipts: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._inbound_refs: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._group_names: OrderedDict[str, tuple[str, float]] = OrderedDict()
         self._profile_tasks: dict[str, asyncio.Task] = {}
         self._first_raw_logged = False
+        # 启动阶段（自身 wxid 探测完成前）的自消息兜底：
+        # 期间入站消息先缓存、不立即投递；探测完成后按 self_wxid / 发送回执
+        # 丢弃自己的回显，其余按原顺序补投。宽限超时或缓存溢出时放行，
+        # 保证不因兜底而漏掉真实消息。
+        self._inbound_lock = asyncio.Lock()
+        self._startup_gate_active = False
+        self._probe_done = False
+        self._startup_buffer: list[
+            tuple[dict[str, Any], dict[str, str] | None, str, dict[str, GolemMember] | None]
+        ] = []
+        self._startup_watchdog: asyncio.Task | None = None
+        self.startup_probe_grace_s = DEFAULT_STARTUP_PROBE_GRACE_S
+        # 登录账号探测间隔：拿到 wxid 后仍低频复探，换号/重登后及时更新，
+        # 否则自回声过滤会一直用旧账号。
+        self.account_probe_interval_s = ACCOUNT_PROBE_INTERVAL_S
 
     def _int_config(self, key: str, default: int, minimum: int) -> int:
         try:
@@ -318,14 +346,6 @@ class GolemPlatformAdapter(Platform):
         return name
 
     # ------------------------------------------------------- 群信息/成员缓存
-
-    async def _contact_for(self, room_id: str) -> tuple[str, dict[str, str]]:
-        """一次 contact/detail 取群名和成员表；失败返回空值，绝不丢消息。
-
-        真正的缓存与降级逻辑在 :mod:`golem_members`；这里保留旧方法名，
-        避免改动 SSE 消费循环。
-        """
-        return await self.directory.contact_for(room_id)
 
     def _cached_member_catalog(self, room_id: str) -> dict[str, GolemMember]:
         """同步读取群成员目录（含群名片/昵称）；不发起网络请求。"""
@@ -576,6 +596,19 @@ class GolemPlatformAdapter(Platform):
                 inbound.message_id,
             )
             return
+        if any(
+            key and key in self._receipts
+            for key in (inbound.message_id, inbound.new_id, inbound.core_id)
+        ):
+            # 发送回执匹配 = 自己刚发出的消息回显，同样跳过。
+            logger.debug(
+                "wechat_golem(%s): skip own message (receipt) new_id=%s",
+                self.meta().id,
+                inbound.message_id,
+            )
+            return
+
+        self._remember_inbound_ref(inbound)
 
         if inbound.message_type not in (None, TEXT_MESSAGE_TYPE):
             logger.debug(
@@ -615,6 +648,99 @@ class GolemPlatformAdapter(Platform):
         members: dict[str, str] | None = None,
         group_name: str = "",
         member_catalog: dict[str, GolemMember] | None = None,
+        inbound: Any = _INBOUND_UNSET,
+    ) -> None:
+        """异步入站入口：串行化后交给 ``_handle_inbound_locked``。
+
+        ``inbound`` 允许 SSE 消费循环把已经解析过的结果传进来，避免同一条
+        消息重复调用 ``parse_inbound``。
+        """
+        async with self._inbound_lock:
+            await self._handle_inbound_locked(
+                raw,
+                members=members,
+                group_name=group_name,
+                member_catalog=member_catalog,
+                inbound=inbound,
+            )
+
+    def _startup_guard(self, inbound) -> str:
+        """启动阶段自消息兜底的判定：``pass`` / ``drop`` / ``buffer``。
+
+        * 探测已完成或已知自身 wxid：交给常规过滤（返回 ``pass``）；
+        * 消息 id 命中本适配器发送回执：确定的自己回显，直接 ``drop``；
+        * 其它情况先 ``buffer``，待探测完成后按 sender id 决定丢弃或补投。
+        """
+        if self._probe_done or self._self_wxid or not self._startup_gate_active:
+            return "pass"
+        for key in (inbound.message_id, inbound.new_id, inbound.core_id):
+            if key and key in self._receipts:
+                return "drop"
+        return "buffer"
+
+    async def _flush_startup_buffer(self, *, reason: str = "probe") -> None:
+        """探测完成后补投启动窗口缓存的消息，丢弃自己的回显。
+
+        在 ``_inbound_lock`` 内串行处理，保证与探测完成后的新消息保持先后
+        顺序；即使探测拿不到 wxid（宽限超时），也会把缓存消息全部放行，
+        宁可偶发一条自己的回显，也不漏掉真实入站消息。
+        """
+        async with self._inbound_lock:
+            if self._probe_done:
+                self._startup_gate_active = False
+                return
+            self._probe_done = True
+            self._startup_gate_active = False
+            pending = self._startup_buffer
+            self._startup_buffer = []
+            if pending:
+                logger.info(
+                    "wechat_golem(%s): flush %d buffered inbound message(s) "
+                    "after startup probe (%s, self=%s)",
+                    self.meta().id,
+                    len(pending),
+                    reason,
+                    self._self_wxid or "unknown",
+                )
+            for raw, buffered_members, buffered_name, buffered_catalog in pending:
+                try:
+                    await self._handle_inbound_locked(
+                        raw,
+                        members=buffered_members,
+                        group_name=buffered_name,
+                        member_catalog=buffered_catalog,
+                    )
+                except Exception as exc:  # noqa: BLE001 - 单条补投失败不影响其它消息
+                    logger.warning(
+                        "wechat_golem(%s): flush buffered inbound failed: %s",
+                        self.meta().id,
+                        exc,
+                    )
+
+    async def _startup_probe_watchdog(self) -> None:
+        """启动宽限计时：探测迟迟不完成时放行缓存消息，确保不漏消息。"""
+        try:
+            await asyncio.sleep(max(0.0, float(self.startup_probe_grace_s)))
+        except asyncio.CancelledError:
+            raise
+        if self._probe_done:
+            return
+        logger.warning(
+            "wechat_golem(%s): startup self probe did not resolve within %.0fs; "
+            "flushing buffered inbound to avoid dropping messages.",
+            self.meta().id,
+            float(self.startup_probe_grace_s),
+        )
+        await self._flush_startup_buffer(reason="timeout")
+
+    async def _handle_inbound_locked(
+        self,
+        raw: dict[str, Any],
+        *,
+        members: dict[str, str] | None = None,
+        group_name: str = "",
+        member_catalog: dict[str, GolemMember] | None = None,
+        inbound: Any = _INBOUND_UNSET,
     ) -> None:
         """异步入站入口：文本保持旧行为，富媒体走下载/降级流程。"""
         self._log_first_raw(raw)
@@ -626,11 +752,12 @@ class GolemPlatformAdapter(Platform):
             self._commit_recall_notice(notice, group_name=group_name)
             return
 
-        inbound = parse_inbound(
-            raw,
-            members=members,
-            member_catalog=member_catalog,
-        )
+        if inbound is _INBOUND_UNSET:
+            inbound = parse_inbound(
+                raw,
+                members=members,
+                member_catalog=member_catalog,
+            )
         if inbound is None:
             logger.debug("wechat_golem(%s): skip non-object message.", self.meta().id)
             return
@@ -640,13 +767,67 @@ class GolemPlatformAdapter(Platform):
             if resolved_group_name:
                 self._remember_group_name(inbound.room_id, resolved_group_name)
 
-        if self._self_wxid and inbound.sender_id == self._self_wxid:
+        # 启动阶段自消息兜底：探测完成前先缓存，探测完成后统一决定丢弃/补投。
+        guard = self._startup_guard(inbound)
+        if guard == "drop":
+            logger.debug(
+                "wechat_golem(%s): skip own message (startup receipt echo) new_id=%s",
+                self.meta().id,
+                inbound.message_id,
+            )
+            return
+        if guard == "buffer":
+            if len(self._startup_buffer) < MAX_STARTUP_BUFFER:
+                self._startup_buffer.append(
+                    (raw, members, group_name, member_catalog)
+                )
+                logger.debug(
+                    "wechat_golem(%s): buffered inbound during startup probe "
+                    "new_id=%s",
+                    self.meta().id,
+                    inbound.message_id,
+                )
+                return
+            # 缓存满：提前放行，先补投已缓存消息再继续处理当前消息，避免丢消息。
+            logger.warning(
+                "wechat_golem(%s): startup buffer full (%d), flushing early.",
+                self.meta().id,
+                len(self._startup_buffer),
+            )
+            self._probe_done = True
+            self._startup_gate_active = False
+            pending = self._startup_buffer
+            self._startup_buffer = []
+            for item in pending:
+                try:
+                    await self._handle_inbound_locked(
+                        item[0],
+                        members=item[1],
+                        group_name=item[2],
+                        member_catalog=item[3],
+                    )
+                except Exception as exc:  # noqa: BLE001 - 单条失败不影响其它消息
+                    logger.warning(
+                        "wechat_golem(%s): flush buffered inbound failed: %s",
+                        self.meta().id,
+                        exc,
+                    )
+
+        own_by_receipt = any(
+            key and key in self._receipts
+            for key in (inbound.message_id, inbound.new_id, inbound.core_id)
+        )
+        if own_by_receipt or (
+            self._self_wxid and inbound.sender_id == self._self_wxid
+        ):
             logger.debug(
                 "wechat_golem(%s): skip own message new_id=%s",
                 self.meta().id,
                 inbound.message_id,
             )
             return
+
+        self._remember_inbound_ref(inbound)
 
         resolved_group_name = group_name or self._cached_group_name(inbound.room_id)
 
@@ -760,6 +941,51 @@ class GolemPlatformAdapter(Platform):
         while len(self._receipts) > MAX_RECEIPTS:
             self._receipts.popitem(last=False)
 
+    @staticmethod
+    def _ref_int(value: Any) -> int:
+        try:
+            return int(str(value).strip())
+        except (TypeError, ValueError):
+            return 0
+
+    def _remember_inbound_ref(self, inbound) -> None:
+        """缓存入站消息的引用元数据，供 Core 1.0.4 的引用接口构造 refer。
+
+        golem-core 1.0.4 起 ``/api/message/quote`` 不再只收 ``refer_id``，
+        而是要求完整 ``refer`` 对象（type/new_id/from_user/chat_user/
+        content/create_time）。这里按入站消息记录一份，回复时按被引用消息
+        的 message_id 反查即可。
+        """
+        # Reply.id 在不同 Core 版本/路径下可能填 svrid（new_id）或 id
+        # （core_id），两个键都缓存同一份 refer，避免只命中其中一个。
+        keys: list[str] = []
+        for candidate in (inbound.new_id, inbound.core_id, inbound.message_id):
+            key = str(candidate or "").strip()
+            if key and key not in keys:
+                keys.append(key)
+        if not keys:
+            return
+        new_id = self._ref_int(inbound.new_id) or self._ref_int(inbound.core_id)
+        if new_id <= 0:
+            return
+        # refermsg 语义与入站解析一致：from_user 为会话（群/对端），
+        # chat_user 为被引用消息的发送者。
+        from_user = inbound.room_id if inbound.is_group else inbound.sender_id
+        chat_user = inbound.sender_id or inbound.room_id
+        refer = {
+            "type": int(inbound.message_type) if inbound.message_type else 1,
+            "new_id": new_id,
+            "from_user": from_user or "",
+            "chat_user": chat_user or "",
+            "content": inbound.content or "",
+            "create_time": int(inbound.timestamp or 0),
+        }
+        for key in keys:
+            self._inbound_refs[key] = refer
+            self._inbound_refs.move_to_end(key)
+        while len(self._inbound_refs) > MAX_INBOUND_REFS:
+            self._inbound_refs.popitem(last=False)
+
     async def send_by_session(
         self,
         session: MessageSesion,
@@ -795,6 +1021,7 @@ class GolemPlatformAdapter(Platform):
             is_group=is_group,
             self_id=self.meta().id,
             self_wxid=self._self_wxid,
+            refer_lookup=lambda rid: self._inbound_refs.get(str(rid)),
         )
         if plan.unsupported:
             logger.debug(
@@ -964,51 +1191,72 @@ class GolemPlatformAdapter(Platform):
 
     # ------------------------------------------------------------ 生命周期
 
+    async def _probe_account_once(self) -> None:
+        """探测一次登录账号；换号/重登后更新 ``_self_wxid``。"""
+        status = await self.client.get_login_status()
+        username = str(status.username or "").strip()
+        if not username:
+            return
+        if username != self._self_wxid:
+            previous = self._self_wxid
+            self._self_wxid = username
+            logger.info(
+                "wechat_golem(%s): account=%s online=%s%s",
+                self.meta().id,
+                username,
+                status.online,
+                f" (was {previous})" if previous else "",
+            )
+        if not self._probe_done:
+            # 探测完成后补投启动窗口缓存的消息（丢弃自己的回显）。
+            await self._flush_startup_buffer(reason="probe")
+
     async def _refresh_account_loop(self) -> None:
-        """定期探测登录账号，用于过滤自己消息的回显。"""
+        """定期探测登录账号：拿一次后仍低频复探，换号/重登时刷新。"""
         while not self._shutdown_event.is_set():
-            if not self._self_wxid:
-                try:
-                    status = await self.client.get_login_status()
-                    if status.username:
-                        self._self_wxid = status.username
-                        logger.info(
-                            "wechat_golem(%s): account=%s online=%s",
-                            self.meta().id,
-                            status.username,
-                            status.online,
-                        )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug(
-                        "wechat_golem(%s): login status probe failed: %s",
-                        self.meta().id,
-                        exc,
-                    )
             try:
-                await asyncio.wait_for(self._shutdown_event.wait(), timeout=60)
+                await self._probe_account_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(
+                    "wechat_golem(%s): login status probe failed: %s",
+                    self.meta().id,
+                    exc,
+                )
+            try:
+                await asyncio.wait_for(
+                    self._shutdown_event.wait(),
+                    timeout=max(0.05, float(self.account_probe_interval_s)),
+                )
             except TimeoutError:
                 pass
 
     async def _handle_stream_raw(self, raw: dict[str, Any]) -> None:
         """处理 SSE 流里的一条原始消息：群聊先读缓存并按需后台预热目录。"""
-        probe = parse_inbound(raw)
+        hint_room, hint_name = inbound_room_hint(raw)
         members = None
         member_catalog = None
         group_name = ""
-        if probe is not None and probe.is_group:
+        if hint_room:
             # 群名/成员目录只同步读缓存；首次拿到之前先用原名，后台预热
             # group_profile 写入缓存，后续消息再用群名片，消息投递不被阻塞。
             group_name, members, member_catalog = self._group_context(
-                probe.room_id,
-                fallback_name=probe.room_name,
+                hint_room,
+                fallback_name=hint_name,
             )
+        # 先用轻量 room hint 查成员上下文，再带上下文只解析一次。
+        probe = parse_inbound(
+            raw,
+            members=members,
+            member_catalog=member_catalog,
+        )
         await self._handle_inbound(
             raw,
             members=members,
             group_name=group_name,
             member_catalog=member_catalog,
+            inbound=probe,
         )
 
     async def run(self) -> None:
@@ -1017,12 +1265,28 @@ class GolemPlatformAdapter(Platform):
             self.meta().id,
             self.base_url,
         )
+        self._startup_gate_active = True
+        self._probe_done = False
         self._account_task = asyncio.create_task(self._refresh_account_loop())
+        self._startup_watchdog = asyncio.create_task(
+            self._startup_probe_watchdog()
+        )
         try:
             async for raw in self.client.stream_messages():
                 if self._shutdown_event.is_set():
                     break
-                await self._handle_stream_raw(raw)
+                try:
+                    await self._handle_stream_raw(raw)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - 单条坏消息绝不能终止 SSE 循环
+                    logger.exception(
+                        "wechat_golem(%s): inbound message handling failed, "
+                        "continuing stream: %s",
+                        self.meta().id,
+                        exc,
+                    )
+                    continue
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -1033,6 +1297,13 @@ class GolemPlatformAdapter(Platform):
             )
         finally:
             await self._cancel_profile_tasks()
+            if self._startup_watchdog is not None:
+                self._startup_watchdog.cancel()
+                try:
+                    await self._startup_watchdog
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
+                self._startup_watchdog = None
             if self._account_task is not None:
                 self._account_task.cancel()
                 try:
@@ -1044,10 +1315,18 @@ class GolemPlatformAdapter(Platform):
 
     async def terminate(self) -> None:
         self._shutdown_event.set()
+        self._startup_gate_active = False
         await self._cancel_profile_tasks()
-        if self._account_task is not None:
-            self._account_task.cancel()
-            self._account_task = None
+        for attr in ("_startup_watchdog", "_account_task"):
+            task = getattr(self, attr)
+            if task is None:
+                continue
+            setattr(self, attr, None)
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
         await self.client.close()
 
     def get_stats(self) -> dict:

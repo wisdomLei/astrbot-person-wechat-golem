@@ -221,6 +221,92 @@ class OwnMessageFilterTests(unittest.TestCase):
         self.assertEqual(event.get_sender_name(), "群名片甲")
 
 
+class StartupSelfGuardTests(unittest.TestCase):
+    """启动窗口自消息兜底：探测完成前缓存，完成后按 self_wxid/回执决定。"""
+
+    @staticmethod
+    def _raw(new_id: int, sender: str, content: str = "你好") -> dict:
+        return {
+            "id": new_id,
+            "new_id": new_id,
+            "content": {"value": content},
+            "sender": {"value": sender},
+            "receiver": {"value": "wxid_friend"},
+            "type": 1,
+        }
+
+    def test_buffers_until_probe_then_drops_own_echo(self) -> None:
+        adapter, queue = make_adapter()
+        adapter._startup_gate_active = True
+
+        async def run() -> None:
+            await adapter._handle_inbound(self._raw(101, "wxid_self"))
+            await adapter._handle_inbound(self._raw(102, "wxid_other"))
+            # 探测完成前不投递，全部先缓存，避免把自己回显当成入站。
+            self.assertTrue(queue.empty())
+            self.assertEqual(len(adapter._startup_buffer), 2)
+            adapter._self_wxid = "wxid_self"
+            await adapter._flush_startup_buffer(reason="probe")
+
+        asyncio.run(run())
+        # 探测完成后只补投真实入站消息，自己的回显被丢弃。
+        self.assertEqual(queue.qsize(), 1)
+        event = queue.get_nowait()
+        self.assertEqual(event.get_sender_id(), "wxid_other")
+        self.assertEqual(event.get_message_str(), "你好")
+        self.assertEqual(adapter._startup_buffer, [])
+
+    def test_receipt_echo_is_dropped_before_probe(self) -> None:
+        adapter, queue = make_adapter()
+        adapter._startup_gate_active = True
+        adapter._receipts["123"] = {"client_id": "c", "create_time": 0}
+
+        async def run() -> None:
+            await adapter._handle_inbound(self._raw(123, "wxid_x"))
+            self.assertTrue(queue.empty())
+            self.assertEqual(adapter._startup_buffer, [])
+
+        asyncio.run(run())
+
+    def test_timeout_flush_delivers_everything_without_loss(self) -> None:
+        adapter, queue = make_adapter()
+        adapter._startup_gate_active = True
+
+        async def run() -> None:
+            await adapter._handle_inbound(self._raw(201, "wxid_self"))
+            await adapter._handle_inbound(self._raw(202, "wxid_other"))
+            self.assertTrue(queue.empty())
+            # 探测超时仍拿不到 wxid：宁可放行缓存消息，也不能漏消息。
+            await adapter._flush_startup_buffer(reason="timeout")
+
+        asyncio.run(run())
+        self.assertEqual(queue.qsize(), 2)
+
+    def test_buffer_overflow_flushes_early_without_loss(self) -> None:
+        adapter, queue = make_adapter()
+        adapter._startup_gate_active = True
+
+        async def run() -> None:
+            with unittest.mock.patch(
+                "plugins.wechat_golem.golem_adapter.MAX_STARTUP_BUFFER", 1
+            ):
+                await adapter._handle_inbound(self._raw(301, "wxid_a"))
+                # 第二条触发溢出：立即把已缓存的也放行，不再继续积压。
+                await adapter._handle_inbound(self._raw(302, "wxid_b"))
+            self.assertEqual(queue.qsize(), 2)
+
+        asyncio.run(run())
+
+    def test_guard_inactive_keeps_immediate_delivery(self) -> None:
+        adapter, queue = make_adapter()
+
+        async def run() -> None:
+            await adapter._handle_inbound(self._raw(401, "wxid_other"))
+
+        asyncio.run(run())
+        self.assertEqual(queue.qsize(), 1)
+
+
 class _StreamDirectory:
     def __init__(self) -> None:
         self.profile = GolemGroupProfile(room_id="123@chatroom", name="测试群")
@@ -568,6 +654,198 @@ class PlatformConfigTests(unittest.TestCase):
                 self.assertIn(key, config)
                 if "default" in item:
                     self.assertEqual(config[key], item["default"])
+
+
+
+
+class _FakeStreamClient:
+    """run() 测试替身：按顺序产出原始消息，不连网络。"""
+
+    def __init__(self, raw_messages) -> None:
+        self.raw_messages = list(raw_messages)
+        self.closed = False
+
+    async def stream_messages(self):
+        for item in self.raw_messages:
+            yield item
+
+    async def get_login_status(self):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(username="", online=False)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class RunLoopResilienceTests(unittest.TestCase):
+    def test_single_bad_message_does_not_stop_stream_loop(self) -> None:
+        adapter, _ = make_adapter()
+        client = _FakeStreamClient([{"n": 1}, {"n": 2}, {"n": 3}])
+        adapter.client = client
+        processed: list[int] = []
+
+        async def handler(raw: dict) -> None:
+            processed.append(raw["n"])
+            if raw["n"] == 2:
+                raise RuntimeError("bad message")
+
+        adapter._handle_stream_raw = handler  # type: ignore[method-assign]
+        asyncio.run(adapter.run())
+        self.assertEqual(processed, [1, 2, 3])
+        self.assertTrue(client.closed)
+
+
+class _LoginStatus:
+    def __init__(self, username: str, online: bool = True) -> None:
+        self.username = username
+        self.online = online
+
+
+class _LoginClient:
+    def __init__(self, statuses: list[_LoginStatus]) -> None:
+        self.statuses = statuses
+        self.calls = 0
+        self.closed = False
+
+    async def get_login_status(self):
+        index = min(self.calls, len(self.statuses) - 1)
+        self.calls += 1
+        return self.statuses[index]
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class AccountProbeTests(unittest.TestCase):
+    def test_probe_updates_self_wxid_when_account_changes(self) -> None:
+        adapter, _ = make_adapter()
+        adapter.client = _LoginClient(
+            [_LoginStatus("wxid_a"), _LoginStatus("wxid_b")]
+        )
+        adapter._probe_done = True
+        asyncio.run(adapter._probe_account_once())
+        self.assertEqual(adapter._self_wxid, "wxid_a")
+        asyncio.run(adapter._probe_account_once())
+        self.assertEqual(adapter._self_wxid, "wxid_b")
+
+    def test_loop_keeps_probing_after_wxid_is_known(self) -> None:
+        adapter, _ = make_adapter()
+        adapter.client = _LoginClient(
+            [_LoginStatus("wxid_a"), _LoginStatus("wxid_b")]
+        )
+        adapter._self_wxid = "wxid_a"
+        adapter._probe_done = True
+        adapter.account_probe_interval_s = 0.01
+
+        async def run() -> None:
+            task = asyncio.create_task(adapter._refresh_account_loop())
+            try:
+                for _ in range(150):
+                    if adapter._self_wxid == "wxid_b":
+                        break
+                    await asyncio.sleep(0.01)
+            finally:
+                adapter._shutdown_event.set()
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+        asyncio.run(run())
+        self.assertEqual(adapter._self_wxid, "wxid_b")
+        self.assertGreaterEqual(adapter.client.calls, 2)
+
+
+class ParseOnceTests(unittest.TestCase):
+    def test_stream_raw_parses_private_message_once(self) -> None:
+        import plugins.wechat_golem.golem_adapter as adapter_module
+
+        adapter, queue = make_adapter()
+        raw = {
+            "id": 501,
+            "new_id": 502,
+            "content": {"value": "你好"},
+            "sender": {"value": "wxid_other"},
+            "receiver": {"value": "wxid_bot"},
+            "type": 1,
+        }
+        with unittest.mock.patch.object(
+            adapter_module,
+            "parse_inbound",
+            wraps=adapter_module.parse_inbound,
+        ) as spy:
+            asyncio.run(adapter._handle_stream_raw(raw))
+            self.assertEqual(spy.call_count, 1)
+        self.assertEqual(queue.qsize(), 1)
+
+    def test_stream_raw_parses_group_message_once_with_member_context(self) -> None:
+        import plugins.wechat_golem.golem_adapter as adapter_module
+
+        adapter, queue = make_adapter()
+        raw = {
+            "id": 511,
+            "new_id": 512,
+            "content": {"value": "zhangsan:\n群消息"},
+            "sender": {"value": "123@chatroom"},
+            "receiver": {"value": "wxid_bot"},
+            "type": 1,
+        }
+        member = GolemMember("wxid_a", nickname="原始昵称", display_name="群名片甲")
+        with unittest.mock.patch.object(
+            adapter,
+            "_group_context",
+            return_value=("测试群", {"zhangsan": "张三"}, {"wxid_a": member}),
+        ):
+            with unittest.mock.patch.object(
+                adapter_module,
+                "parse_inbound",
+                wraps=adapter_module.parse_inbound,
+            ) as spy:
+                asyncio.run(adapter._handle_stream_raw(raw))
+                self.assertEqual(spy.call_count, 1)
+        event = queue.get_nowait()
+        self.assertEqual(event.get_session_id(), "123@chatroom")
+        self.assertEqual(event.get_sender_id(), "zhangsan")
+        self.assertEqual(event.get_sender_name(), "张三")
+        self.assertEqual(event.get_message_str(), "群消息")
+
+
+class TerminateTests(unittest.TestCase):
+    def test_terminate_awaits_cancelled_account_task(self) -> None:
+        adapter, _ = make_adapter()
+
+        class _ClosableClient:
+            closed = False
+
+            async def close(self) -> None:
+                self.closed = True
+
+        client = _ClosableClient()
+        adapter.client = client  # type: ignore[assignment]
+
+        async def run():
+            cancelled = asyncio.Event()
+
+            async def sleeper() -> None:
+                try:
+                    await asyncio.sleep(3600)
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+
+            task = asyncio.create_task(sleeper())
+            await asyncio.sleep(0)
+            adapter._account_task = task
+            await adapter.terminate()
+            return task, cancelled
+
+        task, cancelled = asyncio.run(run())
+        self.assertTrue(task.cancelled())
+        self.assertTrue(cancelled.is_set())
+        self.assertTrue(client.closed)
+        self.assertIsNone(adapter._account_task)
 
 
 if __name__ == "__main__":

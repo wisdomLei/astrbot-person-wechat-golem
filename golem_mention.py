@@ -5,12 +5,12 @@ AstrBot 的 LLM 普通回复只产出纯文本，不会自动产生 ``At`` 组�
 ``remind`` 和正文里的 ``@显示名``。这里做两件事：
 
 1. ``inject_member_directory``：在群聊 LLM 请求的 system prompt 末尾按需附加
-   当前群可 @ 的成员名单（有界条数/长度，重名成员不列出），并约定模型用
-   ``[@名字]`` 标记 @。
+   当前群可 @ 的成员名单（有界条数/长度；重名成员追加可区分后缀后仍列出），
+   并约定模型用 ``[@名字]`` 标记 @。
 2. ``rewrite_chain_mentions``：在发送前把 ``[@名字]`` 替换成真实的
-   ``Plain + At + Plain``；精确匹配群名片或昵称，同名歧义/未知名字原样保留
-   纯文本，绝不误 @。顺带给只有 ``qq`` 没有 ``name`` 的 ``At`` 补上目录里的
-   显示名（例如模型误用了 AstrBot 的 ``mention_user``）。
+   ``Plain + At + Plain``；精确匹配目录标签（含重名后缀）、群名片或昵称，
+   同名歧义/未知名字原样保留纯文本，绝不误 @。顺带给只有 ``qq`` 没有 ``name``
+   的 ``At`` 补上目录里的显示名（例如模型误用了 AstrBot 的 ``mention_user``）。
 
 本模块只做纯数据/字符串转换，不发起网络请求，方便单测。
 """
@@ -39,7 +39,8 @@ _PROMPT_HEADER = (
 _PROMPT_FOOTER = (
     "想 @ 名单里的某位成员时，请在回复正文里原样写 [@名字]（名字必须和名单完全一致），"
     "系统会把它转换成真正的 @ 并提醒对方。\n"
-    "名单外的名字、重名成员和 @所有人 不要使用 @ 标记，也不要输出名单以外的 @ 格式。\n"
+    "重名成员已带（尾号xxxx）后缀，请照抄名单里的完整名字；名单外的名字和 @所有人"
+    " 不要使用 @ 标记，也不要输出名单以外的 @ 格式。\n"
     f"{PROMPT_BLOCK_END}"
 )
 
@@ -80,17 +81,104 @@ def _mention_name(info: Any) -> str:
     return display_name or nickname
 
 
+DUP_SUFFIX_FORMAT = "（尾号{tag}）"
+"""重名成员在目录里追加的可区分后缀（取 username 尾部数字）。"""
+
+SEQ_SUFFIX_FORMAT = "（{n}）"
+"""username 没有可用尾号时退回的序号后缀。"""
+
+
+def _username_tag(username: str) -> str:
+    """取 username 末尾连续数字（最多 4 位）作为重名成员的稳定区分后缀。
+
+    wxid 常见形态是字母+数字（如 ``wxid_abc123``），尾部数字最稳定、可读；
+    纯字母 username 没有数字时返回空串，由调用方退回序号后缀。
+    """
+    match = re.search(r"(\d{1,6})$", username or "")
+    if not match:
+        return ""
+    return match.group(1)[-4:]
+
+
+def unique_mention_labels(catalog: Mapping[str, Any] | None) -> dict[str, str]:
+    """给目录里每个成员分配一个唯一、可 @ 的显示名。
+
+    基础名优先群名片、其次昵称。仅当基础名在目录里撞名（重名成员）时追加
+    ``（尾号xxxx）`` 后缀（username 尾号不可用时退回序号），保证每个成员都
+    能得到可唯一解析的 @ 名；不再把重名成员整批排除。返回 ``username -> 标签``，
+    username（sender id）始终保留，用于把 @ 精确映射回成员。
+    """
+    entries: list[tuple[str, str]] = []
+    for username_key, info in (catalog or {}).items():
+        username = _text(username_key)
+        base = _mention_name(info)
+        if username and base:
+            entries.append((username, base))
+
+    counts: dict[str, int] = {}
+    for _, base in entries:
+        counts[base] = counts.get(base, 0) + 1
+
+    used: set[str] = set()
+    seq: dict[str, int] = {}
+    labels: dict[str, str] = {}
+    for username, base in entries:
+        if counts.get(base, 0) <= 1:
+            label = base
+        else:
+            tag = _username_tag(username)
+            if tag:
+                label = f"{base}{DUP_SUFFIX_FORMAT.format(tag=tag)}"
+            else:
+                n = seq.get(base, 0) + 1
+                seq[base] = n
+                label = f"{base}{SEQ_SUFFIX_FORMAT.format(n=n)}"
+        if len(label) > MAX_MARKER_NAME_LEN:
+            label = label[:MAX_MARKER_NAME_LEN]
+        candidate = label
+        extra = 1
+        # 极端情况下不同基础名拼出的标签可能再次撞名，继续加序号直到唯一。
+        while candidate in used:
+            extra += 1
+            candidate = f"{label}·{extra}"
+            if len(candidate) > MAX_MARKER_NAME_LEN:
+                candidate = candidate[:MAX_MARKER_NAME_LEN]
+        used.add(candidate)
+        labels[username] = candidate
+    return labels
+
+
 def resolve_mention_target(
     name: str,
     catalog: Mapping[str, Any] | None,
 ) -> MentionTarget | None:
-    """按群名片或昵称精确匹配目录里的唯一成员。
+    """按目录标签（含重名后缀）、群名片或昵称精确匹配唯一成员。
 
-    同名（无论是群名片还是昵称撞名）命中多个成员时返回 ``None``，保持纯文本；
-    找不到也返回 ``None``。匹配成功时正文显示名优先用该成员的群名片/昵称。
+    先按 ``unique_mention_labels`` 生成的唯一标签匹配（重名成员用带后缀的
+    标签即可精确 @）；再退回旧的群名片/昵称精确匹配。任何方式命中多个成员
+    （真歧义）都返回 ``None``，保持纯文本，绝不误 @。
     """
     candidate = _text(name)
     if not candidate or not catalog or len(candidate) > MAX_MARKER_NAME_LEN:
+        return None
+
+    label_matches: list[str] = []
+    for username_key, label in unique_mention_labels(catalog).items():
+        if label != candidate:
+            continue
+        info = catalog.get(username_key)
+        display = _mention_name(info) or candidate
+        if not display:
+            continue
+        label_matches.append(username_key)
+    if len(label_matches) == 1:
+        username = label_matches[0]
+        info = catalog.get(username)
+        return MentionTarget(
+            username=username,
+            name=_mention_name(info) or candidate,
+        )
+    if len(label_matches) > 1:
         return None
 
     matches: dict[str, MentionTarget] = {}
@@ -112,21 +200,8 @@ def resolve_mention_target(
 
 
 def _advertisable_names(catalog: Mapping[str, Any]) -> list[str]:
-    """提示词里可列出的唯一显示名；重名/不可唯一解析的名字不列出。"""
-    names: list[str] = []
-    seen: set[str] = set()
-    for username_key, info in catalog.items():
-        username = _text(username_key)
-        _, nickname, display_name = _member_fields(info)
-        preferred = display_name or nickname
-        if not username or not preferred or preferred in seen:
-            continue
-        target = resolve_mention_target(preferred, catalog)
-        if target is None or target.username != username:
-            continue
-        seen.add(preferred)
-        names.append(preferred)
-    return names
+    """提示词里可列出的唯一 @ 名（重名成员带后缀，仍可精确解析）。"""
+    return list(unique_mention_labels(catalog).values())
 
 
 def build_member_directory_prompt(
@@ -296,4 +371,5 @@ __all__ = [
     "inject_member_directory",
     "resolve_mention_target",
     "rewrite_chain_mentions",
+    "unique_mention_labels",
 ]

@@ -28,3 +28,7 @@ wxid_legacy
 wxid_abc
 wxid_abc123
 wxid_wife
+wxid_fake_owner
+wxid_fake_member
+wxid_fake_other
+123456789@chatroom

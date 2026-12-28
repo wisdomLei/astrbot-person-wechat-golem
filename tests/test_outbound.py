@@ -8,7 +8,9 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
+import unittest.mock
 from email import policy
 from email.parser import BytesParser
 from pathlib import Path
@@ -38,6 +40,7 @@ from astrbot.core.platform.message_session import MessageSession  # noqa: E402
 
 from plugins.wechat_golem.golem_adapter import GolemPlatformAdapter  # noqa: E402
 from plugins.wechat_golem.golem_client import (  # noqa: E402
+    GolemAPIError,
     GolemClient,
     GolemOutcomeUnknownError,
 )
@@ -169,6 +172,23 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(quote.text, "你好@张三 再见")
         self.assertEqual(quote.mentions, ("wxid_a",))
         self.assertEqual(quote.refer_id, 99)
+
+    def test_quote_refer_is_looked_up(self) -> None:
+        refer = {
+            "type": 1,
+            "new_id": 99,
+            "from_user": "123@chatroom",
+            "chat_user": "wxid_a",
+            "content": "原话",
+            "create_time": 1700000000,
+        }
+        plan = plan_outbound(
+            [Reply(id="99"), Plain("收到")],
+            is_group=True,
+            refer_lookup=lambda rid: refer if rid == 99 else None,
+        )
+        self.assertEqual(plan.segments[0].kind, "quote")
+        self.assertEqual(plan.segments[0].refer, refer)
 
     def test_text_merges_at_first_text_position(self) -> None:
         plan = plan_outbound(
@@ -396,6 +416,47 @@ class MediaHttpTests(unittest.TestCase):
         self.assertEqual(fields["name"], "a.txt")
         self.assertEqual(files, {})
 
+    def test_reply_media_keeps_refer_id_only(self) -> None:
+        image = self._write("a.png", b"img")
+        session = FakeSession()
+        client = make_client(session)
+        refer = {
+            "type": 1,
+            "new_id": 99,
+            "from_user": "wxid_target",
+            "chat_user": "wxid_a",
+            "content": "原话",
+            "create_time": 1700000000,
+        }
+        plan = plan_outbound(
+            [Reply(id="99"), Image(file=str(image))],
+            is_group=False,
+            refer_lookup=lambda rid: refer,
+        )
+        run(send_outbound_plan(client, "wxid_target", plan))
+        fields, _ = parse_multipart(session.calls[0])
+        self.assertEqual(fields.get("refer_id"), "99")
+        # 图片/视频接口是否校验 refer 对象尚未确认，当前只传 refer_id。
+        self.assertNotIn("refer", fields)
+
+    def test_resolve_media_runs_in_worker_thread(self) -> None:
+        import plugins.wechat_golem.golem_outbound_media as outbound_media
+
+        image = self._write("thread.png", b"img")
+        session = FakeSession()
+        main_ident = threading.get_ident()
+        seen: list[int] = []
+        real = outbound_media.resolve_media
+
+        def spy(*args, **kwargs):
+            seen.append(threading.get_ident())
+            return real(*args, **kwargs)
+
+        with unittest.mock.patch.object(outbound_media, "resolve_media", side_effect=spy):
+            self._send([Image(file=str(image))], is_group=False, session=session)
+        self.assertTrue(seen)
+        self.assertTrue(all(ident != main_ident for ident in seen))
+
     def test_quote_is_json_and_replaces_text(self) -> None:
         session = FakeSession()
         self._send(
@@ -413,6 +474,46 @@ class MediaHttpTests(unittest.TestCase):
                 "refer_id": 1234567890123456789,
             },
         )
+
+    def test_quote_sends_refer_when_available(self) -> None:
+        session = FakeSession()
+        refer = {
+            "type": 1,
+            "new_id": 1234567890123456789,
+            "from_user": "123@chatroom",
+            "chat_user": "wxid_a",
+            "content": "原话",
+            "create_time": 1700000000,
+        }
+        client = make_client(session)
+        plan = plan_outbound(
+            [Reply(id="1234567890123456789"), Plain("收到")],
+            is_group=False,
+            refer_lookup=lambda rid: refer,
+        )
+        run(send_outbound_plan(client, "wxid_target", plan))
+        self.assertEqual(session.paths(), ["/api/message/quote"])
+        payload = session.calls[0]["kwargs"]["json"]
+        self.assertEqual(payload["refer"], refer)
+        self.assertEqual(payload["refer_id"], 1234567890123456789)
+
+    def test_quote_failure_falls_back_to_text(self) -> None:
+        session = FakeSession(
+            raises={"/api/message/quote": GolemAPIError(-1, "type为必填字段")}
+        )
+        client = make_client(session)
+        plan = plan_outbound(
+            [Reply(id="1234567890123456789"), Plain("收到")],
+            is_group=False,
+        )
+        result = run(send_outbound_plan(client, "wxid_target", plan))
+        self.assertEqual(result.sent, 1)
+        self.assertEqual(result.failed, 0)
+        self.assertEqual(
+            session.paths(),
+            ["/api/message/quote", "/api/message/text"],
+        )
+        self.assertEqual(session.calls[1]["kwargs"]["json"]["content"], "收到")
 
     def test_group_at_goes_into_text_and_remind(self) -> None:
         session = FakeSession()
@@ -693,6 +794,49 @@ class AdapterWiringTests(unittest.TestCase):
                 "remind": "wxid_x",
             },
         )
+
+
+    def test_inbound_ref_cached_under_core_and_new_id(self) -> None:
+        session = FakeSession()
+        adapter = GolemPlatformAdapter(
+            {"id": "test_adapter", "base_url": "http://127.0.0.1:1", "token": ""},
+            {},
+            asyncio.Queue(),
+        )
+        adapter.client = make_client(session)
+        raw = {
+            "id": 111,
+            "new_id": 222,
+            "content": {"value": "原话"},
+            "sender": {"value": "wxid_a"},
+            "receiver": {"value": "123@chatroom"},
+            "room_id": "123@chatroom",
+            "room_name": "测试群",
+            "create_time": 1700000000,
+            "type": 1,
+        }
+        message_session = MessageSession(
+            platform_name="test_adapter",
+            message_type=MessageType.FRIEND_MESSAGE,
+            session_id="wxid_target",
+        )
+
+        async def flow() -> None:
+            await adapter._handle_inbound(raw)
+            await adapter.send_by_session(
+                message_session, _chain([Reply(id="111"), Plain("收到")])
+            )
+
+        run(flow())
+        self.assertEqual(set(adapter._inbound_refs), {"111", "222"})
+        self.assertEqual(session.paths(), ["/api/message/quote"])
+        payload = session.calls[0]["kwargs"]["json"]
+        self.assertEqual(payload["content"], "收到")
+        self.assertEqual(payload["refer_id"], 111)
+        refer = payload["refer"]
+        self.assertEqual(refer["new_id"], 222)
+        self.assertEqual(refer["from_user"], "123@chatroom")
+        self.assertEqual(refer["chat_user"], "wxid_a")
 
 
 def _chain(components):

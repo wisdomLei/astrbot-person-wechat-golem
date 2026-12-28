@@ -57,6 +57,12 @@ FORWARD_INDEX_MAX_IMAGES = 20
 
 FORWARD_INDEX_SOURCE = "wechat_golem_forward_index"
 
+FORWARD_EXPIRED_NOTICE = "（转发内容已过期，无法展开）"
+"""引用命中过期索引（有记录但已超出保留期）时追加的提示。"""
+
+FORWARD_UNAVAILABLE_NOTICE = "（转发内容无法展开）"
+"""引用转发卡片但本地索引里完全没有对应记录时追加的提示。"""
+
 _STRING_KEYS = (
     "url",
     "thumb_url",
@@ -358,8 +364,25 @@ class ForwardImageIndex:
         *,
         now: float,
     ) -> ForwardIndexEntry | None:
+        entry, _ = self._lookup_file_status(path, targets, now=now)
+        return entry
+
+    def _lookup_file_status(
+        self,
+        path: Path,
+        targets: set[str],
+        *,
+        now: float,
+    ) -> tuple[ForwardIndexEntry | None, bool]:
+        """返回 ``(命中条目, 是否只命中了过期条目)``。
+
+        当一条记录存在、消息 id 对得上，但已超过保留期时，条目本身会被
+        ``_entry_from_value`` 过滤掉；这里额外判断一次，让上层能区分
+        “过期”与“从未记录过”，从而给出更明确的引用提示。
+        """
         entries = self._load(path)
         best: ForwardIndexEntry | None = None
+        expired_hit = False
         for key, value in entries.items():
             entry = _entry_from_value(
                 str(key),
@@ -367,39 +390,52 @@ class ForwardImageIndex:
                 now=now,
                 ttl_s=self.ttl_s,
             )
-            if entry is None:
+            if entry is not None:
+                if not targets.intersection(entry.ids):
+                    continue
+                if best is None or entry.recorded_at > best.recorded_at:
+                    best = entry
                 continue
-            if not targets.intersection(entry.ids):
+            if not isinstance(value, Mapping):
                 continue
-            if best is None or entry.recorded_at > best.recorded_at:
-                best = entry
-        return best
+            ids = _id_list(value.get("ids") or (key,))
+            if not ids or not targets.intersection(ids):
+                continue
+            try:
+                recorded_at = float(value.get("ts") or 0)
+            except (TypeError, ValueError):
+                recorded_at = 0.0
+            if self.ttl_s > 0 and now - recorded_at > self.ttl_s:
+                expired_hit = True
+        return best, expired_hit
 
-    def lookup(
+    def lookup_status(
         self,
         message_ids: Iterable[Any],
         scope: str,
         *,
         now: float | None = None,
         budget_s: float = FORWARD_INDEX_LOOKUP_BUDGET_S,
-    ) -> ForwardIndexEntry | None:
-        """按候选消息 id 回查；先当前会话，再按文件 mtime 查其它会话。"""
+    ) -> tuple[ForwardIndexEntry | None, bool]:
+        """同 :meth:`lookup`，但额外返回“是否只命中了过期条目”。"""
         ids = _id_list(message_ids)
         scope_text = _text(scope, 512)
         if not ids or not scope_text:
-            return None
+            return None, False
         targets = set(ids)
         moment = float(now if now is not None else self._clock())
         deadline = time.monotonic() + max(0.05, float(budget_s))
+        expired_seen = False
 
         for root in self._roots():
             if time.monotonic() > deadline:
                 break
             primary = self._path_for_root(root, scope_text)
             if primary is not None:
-                hit = self._lookup_file(primary, targets, now=moment)
+                hit, expired = self._lookup_file_status(primary, targets, now=moment)
+                expired_seen = expired_seen or expired
                 if hit is not None:
-                    return hit
+                    return hit, False
             try:
                 candidates = [
                     path
@@ -412,10 +448,28 @@ class ForwardImageIndex:
             for path in candidates[:FORWARD_INDEX_MAX_SCOPES]:
                 if time.monotonic() > deadline:
                     break
-                hit = self._lookup_file(path, targets, now=moment)
+                hit, expired = self._lookup_file_status(path, targets, now=moment)
+                expired_seen = expired_seen or expired
                 if hit is not None:
-                    return hit
-        return None
+                    return hit, False
+        return None, expired_seen
+
+    def lookup(
+        self,
+        message_ids: Iterable[Any],
+        scope: str,
+        *,
+        now: float | None = None,
+        budget_s: float = FORWARD_INDEX_LOOKUP_BUDGET_S,
+    ) -> ForwardIndexEntry | None:
+        """按候选消息 id 回查；先当前会话，再按文件 mtime 查其它会话。"""
+        entry, _ = self.lookup_status(
+            message_ids,
+            scope,
+            now=now,
+            budget_s=budget_s,
+        )
+        return entry
 
 
 def _mtime(path: Path) -> float:

@@ -218,6 +218,48 @@ def _catalog_names(info: Any) -> tuple[str, str]:
     )
 
 
+def _resolve_room(
+    raw: Mapping[str, Any],
+    sender_id: str,
+    receiver_id: str,
+    receiver_name: str,
+) -> tuple[str, str]:
+    """从原始消息字段解析群 ID 与群名（parse_inbound 与快速提示共用）。"""
+    room_id = unwrap_string(raw.get("room_id"))
+    if not room_id and "@chatroom" in receiver_id:
+        room_id = receiver_id
+    if not room_id and "@chatroom" in sender_id:
+        room_id = sender_id
+
+    room_name = unwrap_string(raw.get("room_name")) or unwrap_string(
+        raw.get("chatroom_name")
+    )
+    if not room_name and room_id and receiver_id == room_id:
+        # Core 在群消息里把群名放在 receiver_name；它也是群昵称的唯一来源。
+        room_name = receiver_name
+    return room_id, room_name
+
+
+def inbound_room_hint(raw: Mapping[str, Any]) -> tuple[str, str]:
+    """轻量取得入站消息的 (room_id, room_name)，不解析正文前缀。
+
+    用于 SSE 消费循环在完整 ``parse_inbound`` 之前查群成员缓存，从而只解析
+    一次（带成员上下文）。非群消息或非 mapping 返回空串。
+    """
+    if not isinstance(raw, Mapping):
+        return "", ""
+    sender_id = _id_of(raw.get("sender"))
+    member = raw.get("member")
+    if isinstance(member, Mapping):
+        sender_id = _id_of(member) or sender_id
+    receiver_raw = raw.get("receiver")
+    receiver_id = _id_of(receiver_raw)
+    receiver_name = unwrap_string(raw.get("receiver_name")) or _name_of(
+        receiver_raw
+    )
+    return _resolve_room(raw, sender_id, receiver_id, receiver_name)
+
+
 def parse_inbound(
     raw: Mapping[str, Any],
     *,
@@ -257,18 +299,7 @@ def parse_inbound(
         receiver_raw
     )
 
-    room_id = unwrap_string(raw.get("room_id"))
-    if not room_id and "@chatroom" in receiver_id:
-        room_id = receiver_id
-    if not room_id and "@chatroom" in sender_id:
-        room_id = sender_id
-
-    room_name = unwrap_string(raw.get("room_name")) or unwrap_string(
-        raw.get("chatroom_name")
-    )
-    if not room_name and room_id and receiver_id == room_id:
-        # Core 在群消息里把群名放在 receiver_name；它也是群昵称的唯一来源。
-        room_name = receiver_name
+    room_id, room_name = _resolve_room(raw, sender_id, receiver_id, receiver_name)
 
     if room_id and sender_id == room_id:
         # Core 1.0.2 的群消息把 sender 填成群、receiver 填成机器人，
@@ -393,7 +424,11 @@ def build_astrbot_message(
 
 @dataclass
 class GolemOutbound:
-    """由 AstrBot 消息链提取出的文本出站内容。"""
+    """由 AstrBot 消息链提取出的文本出站内容。
+
+    已废弃（历史兼容）：适配器出站改走 ``golem_outbound_media.plan_outbound``，
+    这里仅保留给旧调用方/单测，新代码不要再使用。
+    """
 
     text: str
     mentions: list[str] = field(default_factory=list)
@@ -402,6 +437,8 @@ class GolemOutbound:
 
 def split_outbound(chain: Sequence[Any]) -> GolemOutbound:
     """把消息链拆成文本 + @成员 ID 列表。
+
+    已废弃（历史兼容）：生产出站不再使用，见 ``golem_outbound_media``。
 
     Core 的 remind 只负责协议层的提醒，微信正文里还必须出现 "@群昵称"，
     否则对方看不到 @。At 组件带 name 时直接拼进正文；没有 name 时只保留
@@ -440,7 +477,7 @@ def build_text_payload(
     text: str,
     mentions: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """构造 POST /api/message/text 的请求体。"""
+    """构造 POST /api/message/text 的请求体（已废弃，仅历史兼容/单测）。"""
     return {
         "content": text,
         "receiver": receiver,

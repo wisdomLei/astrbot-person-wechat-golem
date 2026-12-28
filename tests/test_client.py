@@ -21,6 +21,7 @@ if str(PLUGIN_ROOT) not in sys.path:
 import aiohttp  # noqa: E402
 
 from golem_client import (  # noqa: E402
+    SSE_SOCK_READ_TIMEOUT_S,
     GolemAPIError,
     GolemClient,
     GolemError,
@@ -34,6 +35,7 @@ from golem_client import (  # noqa: E402
     parse_login_status,
     parse_receipt,
     read_response_body,
+    _sse_timeout,
 )
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -468,6 +470,14 @@ class ContractTests(unittest.TestCase):
         asyncio.run(run())
         _, _, kwargs = session.calls[0]
         self.assertNotIn("Authorization", kwargs["headers"])
+
+
+class SseTimeoutTests(unittest.TestCase):
+    def test_sse_timeout_widens_sock_read_without_total_limit(self) -> None:
+        timeout = _sse_timeout(15.0)
+        self.assertIsNone(timeout.total)
+        self.assertEqual(timeout.sock_read, SSE_SOCK_READ_TIMEOUT_S)
+        self.assertGreaterEqual(SSE_SOCK_READ_TIMEOUT_S, 300.0)
 
 
 if __name__ == "__main__":

@@ -34,6 +34,7 @@ from plugins.wechat_golem.golem_mention import (  # noqa: E402
     inject_member_directory,
     resolve_mention_target,
     rewrite_chain_mentions,
+    unique_mention_labels,
 )
 from plugins.wechat_golem.golem_outbound_media import plan_outbound  # noqa: E402
 from plugins.wechat_golem.main import WechatGolemPlugin  # noqa: E402
@@ -139,13 +140,14 @@ class FakeEvent:
 
 
 class MemberDirectoryPromptTests(unittest.TestCase):
-    def test_prompt_lists_unique_preferred_names_and_skips_duplicates(self) -> None:
+    def test_prompt_dedupes_duplicate_names_with_suffix(self) -> None:
         block = build_member_directory_prompt(CATALOG)
         self.assertIn(PROMPT_BLOCK_START, block)
         self.assertIn("- 甲名片", block)
         self.assertIn("- 乙", block)
-        # 两个成员都叫“同名”，提示词不列出，避免模型误 @。
-        self.assertNotIn("同名", block)
+        # 两个成员都叫“同名”：追加序号后缀后仍列出，且互不相同。
+        self.assertIn("- 同名（1）", block)
+        self.assertIn("- 同名（2）", block)
         self.assertIn("[@名字]", block)
 
     def test_prompt_respects_member_and_char_limits(self) -> None:
@@ -212,6 +214,25 @@ class MentionRewriteTests(unittest.TestCase):
         self.assertIn("@乙", text)
         self.assertIn("[@查无此人]", text)
         self.assertIn("[@同名]", text)
+
+    def test_duplicate_name_suffix_marker_maps_to_correct_member(self) -> None:
+        # 重名成员用带后缀的标签精确 @，映射回正确的 sender id，不串人。
+        labels = unique_mention_labels(CATALOG)
+        self.assertEqual(labels["wxid_c"], "同名（1）")
+        self.assertEqual(labels["wxid_s"], "同名（2）")
+        target = resolve_mention_target("同名（1）", CATALOG)
+        self.assertIsNotNone(target)
+        self.assertEqual((target.username, target.name), ("wxid_c", "同名"))
+
+        new_chain, changed = rewrite_chain_mentions(
+            [Plain("找 [@同名（1）] 和 [@同名（2）]")],
+            CATALOG,
+        )
+        self.assertTrue(changed)
+        self.assertEqual(
+            [(item.qq, item.name) for item in new_chain if isinstance(item, At)],
+            [("wxid_c", "同名"), ("wxid_s", "同名")],
+        )
 
     def test_nickname_match_still_uses_display_name_in_at(self) -> None:
         new_chain, changed = rewrite_chain_mentions(
@@ -389,7 +410,9 @@ class PluginHookTests(unittest.TestCase):
         )
         self.assertIn("甲名片", req.system_prompt)
         self.assertIn("乙", req.system_prompt)
-        self.assertNotIn("同名", req.system_prompt)
+        self.assertIn("同名（1）", req.system_prompt)
+        self.assertIn("同名（2）", req.system_prompt)
+        self.assertNotIn("- 同名\n", req.system_prompt)
         self.assertEqual(directory.cached_calls, [ROOM])
 
         private_req = ProviderRequest(prompt="你好", system_prompt="BASE")

@@ -48,7 +48,12 @@ from astrbot.api.message_components import At, File, Image, Plain, Record, Reply
 from astrbot.api.platform import AstrBotMessage
 from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 
-from .golem_forward_images import ForwardImageIndex, ForwardIndexEntry
+from .golem_forward_images import (
+    FORWARD_EXPIRED_NOTICE,
+    FORWARD_UNAVAILABLE_NOTICE,
+    ForwardImageIndex,
+    ForwardIndexEntry,
+)
 from .golem_mapper import (
     TEXT_MESSAGE_TYPE,
     GolemInbound,
@@ -1037,7 +1042,11 @@ def _image_spec(
     file_id = big_id or mid_id or thumb_id
     alt_file_id = thumb_id
     alt_key = thumb_key
-    if file_id and file_id == alt_file_id and not key:
+    if not big_id and not mid_id and thumb_id:
+        # 引用副本常只有缩略图字段（cdnthumburl + cdnthumbaeskey）却仍带
+        # 原图 aeskey；主槽位落到缩略图时必须配缩略图自己的 key。
+        key = thumb_key or key
+    elif file_id and file_id == alt_file_id and not key:
         key = alt_key
     mid_key = attr("cdnmidimgaeskey") or key
     url = _first_http_url(big, mid, thumb)
@@ -1378,7 +1387,12 @@ def _parse_quote(
         _direct_text(refer, "newid"),
         _direct_text(refer, "new_id"),
     )
-    message_id = next((item for item in raw_ids if item), "")
+    # "0" 是微信的占位值，不能当成消息 ID（否则 Reply.id 会变成 "0"，
+    # 下游按归档反查被引用图片时直接失效）。
+    message_id = next(
+        (item for item in raw_ids if item and item != "0"),
+        "",
+    )
     lookup_message_ids = tuple(
         dict.fromkeys(item for item in raw_ids if item and item != "0")
     )
@@ -2038,6 +2052,10 @@ class InboundMediaService:
         self.cache_max_bytes = max(1, int(cache_max_bytes))
         self.cache_ttl_s = max(0, int(cache_ttl_s))
         self._last_prune = 0.0
+        # 近似已用字节数：落盘时累加、prune 后按实际统计重置。用于判断
+        # 是否真的超过上限，只有超限时才强制 prune（避免每次落盘全目录扫描）。
+        self._total_bytes = 0
+        self._state_lock = threading.RLock()
         # 索引不能放进 inbound 目录：prune() 会按 TTL 删除那里的一切文件。
         # 永远写适配器自己的 ``<plugin_data>/wechat_golem/forward_records``，
         # 不探测/不读取其它插件的目录，也不替未安装的插件建目录。
@@ -2063,64 +2081,69 @@ class InboundMediaService:
         suffix = Path(safe_name).suffix or fallback_ext
         target = self._directory(kind) / f"{uuid.uuid4().hex}_{stem}{suffix}"
         target.write_bytes(data)
+        with self._state_lock:
+            self._total_bytes += len(data)
+            over_limit = self._total_bytes > self.cache_max_bytes
         try:
-            # 落盘后立即检查，保证目录不会长期超过 media_cache_mb。
-            self.prune(force=True)
+            # 仅在超限时强制清理；未超限时仍受 prune 自身的 60 秒节流约束。
+            self.prune(force=over_limit)
         except Exception as exc:  # noqa: BLE001 - 清理失败不影响消息投递
             logger.debug("wechat_golem: media prune failed: %s", exc)
         return target
 
     def prune(self, *, force: bool = False) -> None:
-        """按总量和 TTL 清理旧文件；每 60 秒最多执行一次。"""
-        now_monotonic = time.monotonic()
-        if not force and now_monotonic - self._last_prune < PRUNE_INTERVAL_S:
-            return
-        self._last_prune = now_monotonic
-        if not self.root.exists():
-            return
+        """按总量和 TTL 清理旧文件；每 60 秒最多执行一次（force 除外）。"""
+        with self._state_lock:
+            now_monotonic = time.monotonic()
+            if not force and now_monotonic - self._last_prune < PRUNE_INTERVAL_S:
+                return
+            self._last_prune = now_monotonic
+            if not self.root.exists():
+                self._total_bytes = 0
+                return
 
-        now = time.time()
-        files: list[tuple[float, int, Path]] = []
-        total = 0
-        try:
-            entries = list(self.root.rglob("*"))
-        except OSError as exc:  # 清理失败不能影响消息投递
-            logger.debug("wechat_golem: media prune scan failed: %s", exc)
-            return
-        for path in entries:
+            now = time.time()
+            files: list[tuple[float, int, Path]] = []
+            total = 0
             try:
-                if not path.is_file():
-                    continue
-                stat = path.stat()
-            except OSError:
-                continue
-            files.append((stat.st_mtime, stat.st_size, path))
-            total += stat.st_size
-
-        if self.cache_ttl_s > 0:
-            kept: list[tuple[float, int, Path]] = []
-            for entry in files:
-                mtime, size, path = entry
-                if now - mtime <= self.cache_ttl_s:
-                    kept.append(entry)
-                    continue
+                entries = list(self.root.rglob("*"))
+            except OSError as exc:  # 清理失败不能影响消息投递
+                logger.debug("wechat_golem: media prune scan failed: %s", exc)
+                return
+            for path in entries:
                 try:
-                    path.unlink()
-                    total -= size
+                    if not path.is_file():
+                        continue
+                    stat = path.stat()
                 except OSError:
                     continue
-            files = kept
+                files.append((stat.st_mtime, stat.st_size, path))
+                total += stat.st_size
 
-        if total <= self.cache_max_bytes:
-            return
-        for _, size, path in sorted(files, key=lambda item: item[0]):
-            if total <= self.cache_max_bytes:
-                break
-            try:
-                path.unlink()
-                total -= size
-            except OSError:
-                continue
+            if self.cache_ttl_s > 0:
+                kept: list[tuple[float, int, Path]] = []
+                for entry in files:
+                    mtime, size, path = entry
+                    if now - mtime <= self.cache_ttl_s:
+                        kept.append(entry)
+                        continue
+                    try:
+                        path.unlink()
+                        total -= size
+                    except OSError:
+                        continue
+                files = kept
+
+            if total > self.cache_max_bytes:
+                for _, size, path in sorted(files, key=lambda item: item[0]):
+                    if total <= self.cache_max_bytes:
+                        break
+                    try:
+                        path.unlink()
+                        total -= size
+                    except OSError:
+                        continue
+            self._total_bytes = max(0, total)
 
     async def _download_image(
         self,
@@ -2239,7 +2262,10 @@ class InboundMediaService:
             if not data or not _looks_like_image(data, content_type):
                 raise RuntimeError("downloaded image is empty or not an image")
             ext = _image_extension(data, content_type)
-            path = self._save("images", data, name_hint=f"image{ext}", fallback_ext=ext)
+            path = await asyncio.to_thread(
+                self._save, "images", data,
+                name_hint=f"image{ext}", fallback_ext=ext,
+            )
             return Image.fromFileSystem(str(path))
 
         if spec.kind == "emoji":
@@ -2253,7 +2279,10 @@ class InboundMediaService:
                 _validate_image_bytes, data, content_type
             )
             ext = _image_extension(data, content_type)
-            path = self._save("emojis", data, name_hint=f"emoji{ext}", fallback_ext=ext)
+            path = await asyncio.to_thread(
+                self._save, "emojis", data,
+                name_hint=f"emoji{ext}", fallback_ext=ext,
+            )
             return Image.fromFileSystem(str(path))
 
         if spec.kind == "voice":
@@ -2267,7 +2296,10 @@ class InboundMediaService:
             )
             if not data:
                 raise RuntimeError("downloaded voice is empty")
-            path = self._save("voices", data, name_hint=f"voice{ext}", fallback_ext=ext)
+            path = await asyncio.to_thread(
+                self._save, "voices", data,
+                name_hint=f"voice{ext}", fallback_ext=ext,
+            )
             return Record.fromFileSystem(str(path), text=None)
 
         if spec.kind == "video":
@@ -2280,7 +2312,8 @@ class InboundMediaService:
             )
             if not data:
                 raise RuntimeError("downloaded video is empty")
-            path = self._save(
+            path = await asyncio.to_thread(
+                self._save,
                 "videos",
                 data,
                 name_hint="video.mp4",
@@ -2299,7 +2332,10 @@ class InboundMediaService:
             )
             if not data:
                 raise RuntimeError("downloaded file is empty")
-            path = self._save("files", data, name_hint=name, fallback_ext=".bin")
+            path = await asyncio.to_thread(
+                self._save, "files", data,
+                name_hint=name, fallback_ext=".bin",
+            )
             return File(name=name, file=str(path))
 
         raise RuntimeError(f"unsupported media kind: {spec.kind}")
@@ -2506,7 +2542,8 @@ async def _resolve_quoted_forward_text(
 
     只查本适配器自己的 ``plugin_data/wechat_golem/forward_records`` 有界索引
     （默认 7 天 TTL）：入站时写入渲染文本 + 图片元数据，文本和图片一次拿全。
-    不读取任何其它插件目录；索引未命中、损坏或不可用时静默保持现有占位。
+    不读取任何其它插件目录；索引未命中、损坏或不可用时保留标题并追加明确提示
+    （过期用“已过期”，查不到用“无法展开”），不再静默占位。
 
     微信的引用副本里 ``<recorditem>`` 可能为空，只留下 ``[聊天记录] 标题``；
     命中后替换引用正文，并把图片 Spec 追加进 ``QuoteInfo.media``，随后由
@@ -2526,17 +2563,28 @@ async def _resolve_quoted_forward_text(
     if not candidate_ids and quote.message_id and quote.message_id != "0":
         candidate_ids = (quote.message_id,)
     if not candidate_ids:
+        if quote.forward_placeholder:
+            return replace(
+                quote,
+                text=f"{quote.text}{FORWARD_UNAVAILABLE_NOTICE}",
+            )
         return quote
     scope = _scope_for_inbound(inbound, platform_id)
     if not scope:
+        if quote.forward_placeholder:
+            return replace(
+                quote,
+                text=f"{quote.text}{FORWARD_UNAVAILABLE_NOTICE}",
+            )
         return quote
 
     index_entry: ForwardIndexEntry | None = None
+    expired_hit = False
     image_limit = _forward_max_images(forward_record_max_images)
     if media is not None:
         try:
-            index_entry = await asyncio.to_thread(
-                media.forward_index.lookup,
+            index_entry, expired_hit = await asyncio.to_thread(
+                media.forward_index.lookup_status,
                 candidate_ids,
                 scope,
             )
@@ -2548,6 +2596,7 @@ async def _resolve_quoted_forward_text(
                 exc,
             )
             index_entry = None
+            expired_hit = False
         if index_entry is not None:
             logger.debug(
                 "wechat_golem(%s): forward index hit ids=%s scope=%s",
@@ -2576,7 +2625,14 @@ async def _resolve_quoted_forward_text(
                 specs.append(spec)
             if len(specs) >= image_limit:
                 break
-    if not full_text and not specs:
+    new_text = full_text or quote.text
+    placeholder_miss = quote.forward_placeholder and not full_text
+    if placeholder_miss:
+        # 占位且索引没查到正文：给出明确提示，而不是只留模糊的“标题”。
+        # 过期条目与从未记录过分开表述，方便用户/模型判断能否恢复。
+        notice = FORWARD_EXPIRED_NOTICE if expired_hit else FORWARD_UNAVAILABLE_NOTICE
+        new_text = f"{quote.text}{notice}"
+    if not full_text and not specs and not placeholder_miss:
         return quote
     if specs:
         logger.debug(
@@ -2587,7 +2643,7 @@ async def _resolve_quoted_forward_text(
         )
     return replace(
         quote,
-        text=full_text or quote.text,
+        text=new_text,
         media=tuple(quote.media) + tuple(specs),
     )
 
@@ -2854,6 +2910,16 @@ async def build_rich_message(
         message.quoted_media_kind = quote.media_kind
         message.quoted_media_state = quote_state
         message.quoted_media_type = quote.quoted_type
+        # refermsg 的 svrid/newid/new_id 都是候选消息 ID；归档记录按原消息
+        # 的 message_id 落盘，下游（史官等）需要逐个尝试而不是只看 Reply.id。
+        candidate_ids = list(quote.lookup_message_ids)
+        if (
+            quote.message_id
+            and quote.message_id != "0"
+            and quote.message_id not in candidate_ids
+        ):
+            candidate_ids.insert(0, quote.message_id)
+        message.quoted_message_ids = candidate_ids
         # 引用合并转发时把解析结果标在事件消息上，供 on_llm_request 兜底
         # 注入（即使 AstrBot 核心或旧版运行时不提取 Reply 也能看到）。
         message.quoted_forward = bool(

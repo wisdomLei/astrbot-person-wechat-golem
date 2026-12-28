@@ -465,7 +465,11 @@ class GolemMemberDirectory:
             return name, dict(members)
 
     async def member_table(self, room_id: str) -> dict[str, str]:
-        """``username -> 显示名``；拿不到就返回空表。"""
+        """``username -> 显示名``；拿不到就返回空表。
+
+        保留兼容旧调用方/测试；适配器入站路径已改用 ``cached_profile`` /
+        ``group_profile``。
+        """
         _, members = await self.contact_for(room_id)
         return members
 

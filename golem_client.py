@@ -499,6 +499,24 @@ async def read_response_body(response: Any, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
+SSE_SOCK_READ_TIMEOUT_S = 300.0
+"""SSE 连接读超时（秒）。
+
+Core 会发送 ``: heartbeat`` 注释行维持连接，但心跳间隔未在客户端侧确认；
+60 秒读超时若大于心跳间隔会触发无谓重连，这里放宽到 300 秒，同时仍能在
+半开连接上发现长时间无数据。
+"""
+
+
+def _sse_timeout(request_timeout: float) -> aiohttp.ClientTimeout:
+    """构造 SSE 长连接超时：无总时长限制，按读超时检测半开连接。"""
+    return aiohttp.ClientTimeout(
+        total=None,
+        connect=min(15.0, float(request_timeout)),
+        sock_read=SSE_SOCK_READ_TIMEOUT_S,
+    )
+
+
 class GolemClient:
     """一个 Golem Core 实例的 HTTP 客户端。"""
 
@@ -743,32 +761,6 @@ class GolemClient:
         )
         return parse_contact_details(data)
 
-    async def download_media(
-        self,
-        url: str,
-        *,
-        max_bytes: int = MAX_MEDIA_BYTES,
-    ) -> tuple[bytes, str]:
-        """下载媒体（P0 未使用，留给 P1 图片/语音）。"""
-        target = url if url.startswith(("http://", "https://")) else self._url(url)
-        session = await self.ensure_session()
-        try:
-            async with session.get(
-                target,
-                headers=self._headers(accept="*/*"),
-                timeout=aiohttp.ClientTimeout(total=60),
-            ) as response:
-                if response.status >= 400:
-                    text = await response.text()
-                    raise GolemAPIError(
-                        response.status,
-                        f"download failed: HTTP {response.status}: {text[:200]}",
-                    )
-                data = await read_response_body(response, max_bytes)
-                return data, response.headers.get("Content-Type", "")
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            raise GolemError(f"download failed: {exc}") from exc
-
     # ------------------------------------------------------- 入站媒体下载
 
     async def _request_binary(
@@ -1001,11 +993,7 @@ class GolemClient:
 
     async def _stream_once(self) -> AsyncIterator[str]:
         session = await self.ensure_session()
-        timeout = aiohttp.ClientTimeout(
-            total=None,
-            connect=min(15.0, self.request_timeout),
-            sock_read=60.0,
-        )
+        timeout = _sse_timeout(self.request_timeout)
         async with session.get(
             self._url("/api/message/sync"),
             headers=self._headers(accept="text/event-stream"),
