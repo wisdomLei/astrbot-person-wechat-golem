@@ -70,7 +70,7 @@ README 调整数据目录/保留天数。本适配器自身只保留 7 天有界
 | 语音转写 | ✅ 已支持（可关） | 入站语音调用 `POST /api/message/transcribe/voice`，成功时保留 `Record` 并追加文字；与 `download_voice` 可独立组合，见下文策略 |
 | 视频 | ✅ 已支持（可关下载） | 入站 `type=43` → `Video`；`download_video=false` 时只保留 `[视频]`；出站 `POST /api/message/video` |
 | 文件 | ✅ 已支持（可关下载） | 入站 appmsg 文件 → `File`；`download_files=false` 时只保留 `[文件] 名称`；出站 `POST /api/message/file` |
-| 引用 | ✅ 已支持 | 入站 `<refermsg>` → `Reply`（外围 XML 损坏时也能从原文恢复 `refermsg`）；被引用的图片/语音/文件按同一套 `MediaSpec` 下载后挂进 `Reply.chain`，并在消息上标记 `quoted_media_kind/state` 与全部候选消息 ID（`quoted_message_ids`，来自 `svrid`/`newid`/`new_id`，过滤 `"0"`）；引用副本只有缩略图字段（`cdnthumburl` + `cdnthumbaeskey`）时用缩略图自己的 key 下载；引用「合并转发」且引用副本为空/退化时按 `svrid`/`newid`/`new_id` 回查插件自己的转发索引，补全正文并把记录里的图片挂进 `Reply.chain`（索引未命中时保留标题并给出“已过期/无法展开”的明确提示，不读其它插件目录）；`on_llm_request` 兜底把转发正文与 `[图片]` 占位注入当前请求且不重复；出站 `Reply` → `POST /api/message/quote` |
+| 引用 | ✅ 已支持 | 入站 `<refermsg>` → `Reply`（外围 XML 损坏时也能从原文恢复 `refermsg`）；被引用的图片/语音/文件按同一套 `MediaSpec` 下载后挂进 `Reply.chain`，并在消息上标记 `quoted_media_kind/state` 与全部候选消息 ID（`quoted_message_ids`，来自 `svrid`/`newid`/`new_id`，过滤 `"0"`）；引用副本只有缩略图字段（`cdnthumburl` + `cdnthumbaeskey`）时用缩略图自己的 key 下载；`refermsg` 的 `svrid`/`newid`/`new_id` 逐字段跳过微信的 `"0"` 占位，`fromusr` 是 `xxx@chatroom` 群号时不当作发送者（改用引用者作为候选 sender）；`POST /api/message/download/image` 兜底会按主身份、单个 `svrid`/`newid` 身份与备选 sender 依次重试，Core 返回 HTTP 404/405/501（接口不存在）时立即停止重试；引用「合并转发」且引用副本为空/退化时按 `svrid`/`newid`/`new_id` 回查插件自己的转发索引，补全正文并把记录里的图片挂进 `Reply.chain`（索引未命中时保留标题并给出“已过期/无法展开”的明确提示，不读其它插件目录）；`on_llm_request` 兜底把转发正文与 `[图片]` 占位注入当前请求且不重复；出站 `Reply` → `POST /api/message/quote` |
 | @ | ✅ 已支持 | 入站 `source/atuserlist` → `At`；出站群聊 `At` → `remind` + 正文 `@昵称`；群聊 AI 用 `[@名字]` 标记真实 @ 成员（见下文）；`@所有人`/`AtAll` 未单独支持 |
 | 拍一拍 | ⚠️ 部分 | 出站 `Poke` → `POST /api/message/pat`；入站没有可靠的拍一拍事件 |
 | 撤回（出站） | ✅ 已支持 | 仅限本适配器发出且保存过回执的消息 |
@@ -505,6 +505,12 @@ C:\path\to\AstrBot\.venv\Scripts\python.exe -m pip install -r requirements.txt
 - 图片/视频/文件优先走 `GET /api/cdn/download/*`（微信 4.x 的 `cdn*url + aeskey`）；
   图片失败时会再尝试 `POST /api/message/download/image`。旧版 `/api/message/download/file`
   的 `attachid` 形式 Core 不接受，故未使用。
+- Core 1.0.3 上实测 `POST /api/message/download/image` 返回 HTTP 404（接口不存在），
+  适配器收到 404 后不再换身份重试。若 Core 内部 CDN DNS 刷新失败
+  （`[cdn::refresh::dns] 请求错误: 数据长度不足10`），所有依赖 `/api/cdn/download/*`
+  的媒体（入站原图、引用图、转发记录图）都会下载失败；微信 4.x 图片只有 Core 能解密
+  下载，适配器只能降级为占位文本并打 WARN，无法在插件侧绕过，需要修复/升级 Core 或
+  其网络/DNS 环境。
 - 视频依赖 `cdnvideourl + aeskey`（微信 4.x）；更老的纯 HTTP 视频 URL 暂不下载。
 - appmsg 文件按 `cdnattachurl + aeskey` 下载；XML 缺少这两个字段时只保留 `[文件] 名称`。
 - 语音时长由适配器估算（MP3 帧、AMR 帧数、WAV 头）；估不出来时按 1 秒发送，只影响气泡长度。

@@ -36,6 +36,7 @@ from astrbot.api.message_components import (  # noqa: E402
 )
 
 from plugins.wechat_golem.golem_adapter import GolemPlatformAdapter  # noqa: E402
+from plugins.wechat_golem.golem_client import GolemAPIError  # noqa: E402
 from plugins.wechat_golem.golem_inbound_media import (  # noqa: E402
     InboundMediaService,
     build_rich_message,
@@ -140,6 +141,31 @@ class FakeClient:
         if self.fail or self.transcribe_fail:
             raise RuntimeError("transcribe failed")
         return self.transcript
+
+
+class _IdentityClient(FakeClient):
+    """只接受指定 (message_id, new_id, sender) 组合的消息取图替身。"""
+
+    def __init__(
+        self,
+        accept: set[tuple[int, int, str]],
+        *,
+        error: Exception | None = None,
+        **kwargs,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.accept = accept
+        self.error = error
+
+    async def download_message_image(
+        self, message_id, new_id, sender, size, *, max_bytes=None
+    ):
+        self.calls.append(("old_image", (message_id, new_id, sender, size), {}))
+        if self.error is not None:
+            raise self.error
+        if (message_id, new_id, sender) not in self.accept:
+            raise RuntimeError("message not found")
+        return PNG, "image/png"
 
 
 class MediaTestCase(unittest.TestCase):
@@ -1096,6 +1122,184 @@ class QuotedImageTests(MediaTestCase):
                 media=self.service(FakeClient(payloads={"emoji": PNG})),
             )
         )
+
+    def quoted_image_raw(self, *, refer_extra: str, img: str) -> dict:
+        escaped = (
+            f"<msg><img {img}/></msg>"
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+        )
+        return {
+            "id": 40,
+            "new_id": 41,
+            "type": 49,
+            "room_id": "123@chatroom",
+            "room_name": "测试群",
+            "content": {
+                "value": (
+                    "wxid_sender:\n<msg><appmsg><title>引用</title><type>57</type>"
+                    "<refermsg><type>3</type>"
+                    f"{refer_extra}"
+                    "<displayname>甲</displayname>"
+                    f"<content>{escaped}</content>"
+                    "</refermsg></appmsg></msg>"
+                )
+            },
+            "sender": {"value": "wxid_sender"},
+            "receiver": {"value": "wxid_bot"},
+        }
+
+    def test_quoted_image_ids_ignore_zero_placeholders(self) -> None:
+        cases = [
+            (
+                "<svrid>0</svrid><newid>0</newid><new_id>888</new_id>"
+                "<chatusr>wxid_other</chatusr>",
+                888,
+                888,
+            ),
+            (
+                "<svrid>555</svrid><newid>0</newid><new_id>0</new_id>"
+                "<chatusr>wxid_other</chatusr>",
+                555,
+                0,
+            ),
+            (
+                "<svrid>0</svrid><newid>777</newid>"
+                "<chatusr>wxid_other</chatusr>",
+                777,
+                777,
+            ),
+        ]
+        img = (
+            'cdnbigimgurl="https://cdn.example.com/q.jpg" '
+            'aeskey="0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a" length="4096"'
+        )
+        for refer_extra, expected_message_id, expected_new_id in cases:
+            with self.subTest(refer_extra=refer_extra):
+                inbound = parse_inbound(
+                    self.quoted_image_raw(refer_extra=refer_extra, img=img)
+                )
+                assert inbound is not None
+                parsed = parse_rich_inbound(
+                    inbound, self_id="astrbot", self_wxid="wxid_bot"
+                )
+                assert parsed.quote is not None
+                spec = parsed.quote.media[0]
+                self.assertEqual(spec.message_id, expected_message_id)
+                self.assertEqual(spec.new_id, expected_new_id)
+
+    def test_quoted_image_skips_chatroom_sender_and_uses_inbound_sender(self) -> None:
+        thumb_id = "cd" * 20
+        thumb_key = "1b" * 16
+        raw = self.quoted_image_raw(
+            refer_extra="<svrid>777</svrid><fromusr>999@chatroom</fromusr>",
+            img=(
+                f'cdnthumburl="{thumb_id}" cdnthumbaeskey="{thumb_key}" '
+                'length="4096"'
+            ),
+        )
+        inbound = parse_inbound(raw)
+        assert inbound is not None
+        parsed = parse_rich_inbound(inbound, self_id="astrbot", self_wxid="wxid_bot")
+        assert parsed.quote is not None
+        self.assertEqual(parsed.quote.sender_id, "")
+        self.assertEqual(parsed.quote.media[0].sender, "")
+
+        client = FakeClient(cdn_fail=True, payloads={"old_image": PNG})
+        message = asyncio.run(
+            build_rich_message(
+                inbound,
+                self_id="astrbot",
+                self_wxid="wxid_bot",
+                media=self.service(client),
+            )
+        )
+        assert message is not None
+        self.assertEqual(message.quoted_media_state, "fetched")
+        old_calls = [call for call in client.calls if call[0] == "old_image"]
+        self.assertEqual(old_calls[0][1], (777, 0, "wxid_sender", 4096))
+
+    def test_quoted_image_message_fallback_retries_as_new_id(self) -> None:
+        raw = self.quoted_image_raw(
+            refer_extra="<svrid>777</svrid><chatusr>wxid_other</chatusr>",
+            img=(
+                f'cdnthumburl="{"cd" * 20}" cdnthumbaeskey="{"1b" * 16}" '
+                'length="4096"'
+            ),
+        )
+        inbound = parse_inbound(raw)
+        assert inbound is not None
+        client = _IdentityClient({(0, 777, "wxid_other")}, cdn_fail=True)
+        message = asyncio.run(
+            build_rich_message(
+                inbound,
+                self_id="astrbot",
+                self_wxid="wxid_bot",
+                media=self.service(client),
+            )
+        )
+        assert message is not None
+        self.assertEqual(message.quoted_media_state, "fetched")
+        old_calls = [call for call in client.calls if call[0] == "old_image"]
+        self.assertEqual(
+            [call[1][:2] for call in old_calls],
+            [(777, 0), (0, 777)],
+        )
+
+    def test_quoted_image_message_fallback_retries_alt_sender(self) -> None:
+        raw = self.quoted_image_raw(
+            refer_extra="<svrid>777</svrid><chatusr>wxid_other</chatusr>",
+            img=(
+                f'cdnthumburl="{"cd" * 20}" cdnthumbaeskey="{"1b" * 16}" '
+                'length="4096"'
+            ),
+        )
+        inbound = parse_inbound(raw)
+        assert inbound is not None
+        client = _IdentityClient({(777, 0, "wxid_sender")}, cdn_fail=True)
+        message = asyncio.run(
+            build_rich_message(
+                inbound,
+                self_id="astrbot",
+                self_wxid="wxid_bot",
+                media=self.service(client),
+            )
+        )
+        assert message is not None
+        self.assertEqual(message.quoted_media_state, "fetched")
+        old_calls = [call for call in client.calls if call[0] == "old_image"]
+        self.assertEqual(old_calls[0][1], (777, 0, "wxid_other", 4096))
+        self.assertEqual(old_calls[1][1], (0, 777, "wxid_other", 4096))
+        self.assertEqual(old_calls[2][1], (777, 0, "wxid_sender", 4096))
+
+    def test_quoted_image_message_fallback_stops_on_http_404(self) -> None:
+        raw = self.quoted_image_raw(
+            refer_extra="<svrid>777</svrid><chatusr>wxid_other</chatusr>",
+            img=(
+                f'cdnthumburl="{"cd" * 20}" cdnthumbaeskey="{"1b" * 16}" '
+                'length="4096"'
+            ),
+        )
+        inbound = parse_inbound(raw)
+        assert inbound is not None
+        client = _IdentityClient(
+            set(),
+            cdn_fail=True,
+            error=GolemAPIError(404, "HTTP 404: Not Found"),
+        )
+        message = asyncio.run(
+            build_rich_message(
+                inbound,
+                self_id="astrbot",
+                self_wxid="wxid_bot",
+                media=self.service(client),
+            )
+        )
+        assert message is not None
+        self.assertEqual(message.quoted_media_state, "failed")
+        old_calls = [call for call in client.calls if call[0] == "old_image"]
+        self.assertEqual(len(old_calls), 1)
 
     def test_quoted_text_reports_kind_without_media(self) -> None:
         message = self.build("appmsg_refermsg.json", FakeClient())

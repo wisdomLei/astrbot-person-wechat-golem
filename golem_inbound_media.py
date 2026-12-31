@@ -228,6 +228,28 @@ def _direct_text(element: ET.Element | None, tag: str) -> str:
     return _node_text(_direct_child(element, tag))
 
 
+def _non_zero_text(element: ET.Element | None, *tags: str) -> str:
+    """按顺序取第一个非空且非 ``"0"`` 的标签文本（微信用 ``"0"`` 占位）。"""
+    for tag in tags:
+        value = _direct_text(element, tag)
+        if value and value != "0":
+            return value
+    return ""
+
+
+def _is_room_id(value: str) -> bool:
+    return value.strip().lower().endswith("@chatroom")
+
+
+def _quote_sender(refer: ET.Element | None) -> str:
+    """被引用消息的发送者；群里 ``fromusr`` 可能是 ``xxx@chatroom`` 群号，跳过。"""
+    for tag in ("chatusr", "chatuser", "fromusr", "fromuser"):
+        value = _direct_text(refer, tag)
+        if value and not _is_room_id(value):
+            return value
+    return ""
+
+
 def _node_inner_xml(element: ET.Element | None) -> str:
     """取元素的文本或子节点序列化结果（引用内容可能是转义 XML）。"""
     if element is None:
@@ -448,6 +470,8 @@ class MediaSpec:
     message_id: int = 0
     new_id: int = 0
     sender: str = ""
+    alt_sender: str = ""
+    """备选发送者：主 ``sender`` 取图失败后再试（例如引用者本人）。"""
     duration_ms: int = 0
     format_code: int = 0
     local_path: str = ""
@@ -1396,8 +1420,6 @@ def _parse_quote(
     lookup_message_ids = tuple(
         dict.fromkeys(item for item in raw_ids if item and item != "0")
     )
-    from_user = _direct_text(refer, "fromusr") or _direct_text(refer, "fromuser")
-    chat_user = _direct_text(refer, "chatusr") or _direct_text(refer, "chatuser")
     display_name = _direct_text(refer, "displayname")
     content = _node_inner_xml(_direct_child(refer, "content"))
     text = _describe_quoted(
@@ -1423,7 +1445,7 @@ def _parse_quote(
         forward_record_max_items=forward_record_max_items,
     )
 
-    sender = chat_user or from_user
+    sender = _quote_sender(refer)
     sender_id = sender
     if self_wxid and sender == self_wxid:
         # AstrBot 的引用唤醒规则比较 Reply.sender_id 与 event.get_self_id()，
@@ -1526,17 +1548,10 @@ def _quoted_media(
     """
     kind = _QUOTED_KIND_BY_TYPE.get(_to_int(quoted_type), "")
     message_id = _to_int(
-        _direct_text(refer, "svrid")
-        or _direct_text(refer, "newid")
-        or _direct_text(refer, "new_id")
+        _non_zero_text(refer, "svrid", "newid", "new_id")
     )
-    new_id = _to_int(_direct_text(refer, "newid") or _direct_text(refer, "new_id"))
-    sender = (
-        _direct_text(refer, "chatusr")
-        or _direct_text(refer, "chatuser")
-        or _direct_text(refer, "fromusr")
-        or _direct_text(refer, "fromuser")
-    )
+    new_id = _to_int(_non_zero_text(refer, "newid", "new_id"))
+    sender = _quote_sender(refer)
     text = normalize_xml(content)
     if not text:
         return kind, ()
@@ -2155,12 +2170,15 @@ class InboundMediaService:
         limit = max(1, int(max_bytes))
         errors: list[str] = []
         repaired_fallback: tuple[bytes, str] | None = None
+        last_exception: Exception | None = None
 
         async def _attempt(source: str, loader: Any) -> tuple[bytes, str] | None:
-            nonlocal repaired_fallback
+            nonlocal repaired_fallback, last_exception
+            last_exception = None
             try:
                 data, content_type = await loader()
             except Exception as exc:  # noqa: BLE001 - 继续尝试下一种来源
+                last_exception = exc
                 errors.append(f"{source}: {type(exc).__name__}: {exc}")
                 return None
             if len(data) > limit:
@@ -2213,18 +2231,48 @@ class InboundMediaService:
             if result is not None:
                 return result
         if spec.message_id or spec.new_id:
-            result = await _attempt(
-                "message",
-                lambda: self.client.download_message_image(
-                    spec.message_id,
-                    spec.new_id,
-                    spec.sender,
-                    spec.size,
-                    max_bytes=limit,
-                ),
-            )
-            if result is not None:
-                return result
+            identities: list[tuple[int, int]] = []
+
+            def add_identity(message_id: int, new_id: int) -> None:
+                pair = (max(0, int(message_id)), max(0, int(new_id)))
+                if pair != (0, 0) and pair not in identities:
+                    identities.append(pair)
+
+            # 引用副本的 svrid 常等于原消息的 Core new_id 而不是 Core id；
+            # 主身份失败后按单个身份再试，避免把 svrid 错放进 id 槽位。
+            add_identity(spec.message_id, spec.new_id)
+            add_identity(0, spec.message_id)
+            add_identity(0, spec.new_id)
+            senders: list[str] = []
+            for value in (spec.sender, spec.alt_sender):
+                text = (value or "").strip()
+                if text and text not in senders:
+                    senders.append(text)
+            if identities and not senders:
+                errors.append("message: missing sender")
+            endpoint_missing = False
+            for sender_index, sender in enumerate(senders, 1):
+                for message_id, new_id in identities:
+                    result = await _attempt(
+                        f"message:{message_id}/{new_id}#{sender_index}",
+                        lambda mid=message_id, nid=new_id, snd=sender: (
+                            self.client.download_message_image(
+                                mid,
+                                nid,
+                                snd,
+                                spec.size,
+                                max_bytes=limit,
+                            )
+                        ),
+                    )
+                    if result is not None:
+                        return result
+                    # Core 没有这个接口（HTTP 404/405/501）时，换身份重试没意义。
+                    if getattr(last_exception, "code", None) in (404, 405, 501):
+                        endpoint_missing = True
+                        break
+                if endpoint_missing:
+                    break
         if repaired_fallback is not None:
             logger.warning(
                 "wechat_golem: all image sources failed strict decode; "
@@ -2388,6 +2436,12 @@ def _quote_media_with_fallback(quote: QuoteInfo, inbound: GolemInbound) -> Quote
                     updates["new_id"] = current_new_id
             if not spec.sender and inbound.sender_id:
                 updates["sender"] = inbound.sender_id
+            elif (
+                inbound.sender_id
+                and inbound.sender_id != spec.sender
+                and not spec.alt_sender
+            ):
+                updates["alt_sender"] = inbound.sender_id
         specs.append(replace(spec, **updates) if updates else spec)
     return replace(quote, media=tuple(specs))
 

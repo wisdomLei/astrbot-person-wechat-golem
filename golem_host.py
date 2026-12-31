@@ -20,6 +20,7 @@ from astrbot.api.message_components import Poke
 from astrbot.api.platform import AstrBotMessage, Group, MessageMember, MessageType
 
 from .golem_client import DEFAULT_BASE_URL
+from .golem_mapper import member_name
 
 # ---------------------------------------------------------------- 撤回事件
 
@@ -32,6 +33,65 @@ _REVOKE_REPLACE = re.compile(
     r"<replacemsg>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</replacemsg>",
     re.IGNORECASE | re.DOTALL,
 )
+_REVOKE_PREFIX_MAX = 128
+"""群正文里发送者前缀的最大长度（与 golem_mapper 保持一致）。"""
+
+
+def _revoke_operator_prefix(content: str) -> str:
+    """取群撤回正文 ``<发送者>:\\n<sysmsg...`` 里的发送者。
+
+    群消息的正文固定是 ``发送者:\\n正文``；撤回通知的正文则是
+    ``发送者:\\n<sysmsg type="revokemsg">``。只接受冒号后紧跟换行（真实
+    换行或字面量 ``\\n``）再接 ``<sysmsg`` 的形状，避免把普通正文里的
+    ``注意: 你好`` 误当成操作人。
+    """
+    text = content.lstrip()
+    colon = text.find(":")
+    if colon <= 0 or colon > _REVOKE_PREFIX_MAX:
+        return ""
+    candidate = text[:colon].strip()
+    if not candidate:
+        return ""
+    rest = text[colon + 1 :]
+    if rest.startswith("\\n"):
+        rest = rest[2:]
+    elif rest.startswith("\r\n"):
+        rest = rest[2:]
+    elif rest[:1] in ("\n", "\r"):
+        rest = rest[1:]
+    else:
+        return ""
+    if not rest.lstrip().lower().startswith("<sysmsg"):
+        return ""
+    return candidate
+
+
+def _resolve_revoke_operator(
+    candidate: str,
+    members: Mapping[str, Any] | None,
+) -> tuple[str, str]:
+    """把正文前缀解析成 ``(operator_id, operator_name)``。
+
+    与 :mod:`golem_mapper` 的群成员解析保持一致：前缀命中成员表的
+    ``username`` 时直接当身份；前缀是成员显示名（中文昵称/群名片）时反查
+    出 username；wxid 前缀不需要成员表。都没命中就保留原文并记 debug，
+    绝不抛异常。
+    """
+    info = members.get(candidate) if members else None
+    if info is not None:
+        return candidate, member_name(info) or candidate
+    if candidate.lower().startswith("wxid_"):
+        return candidate, ""
+    if members:
+        for username, value in members.items():
+            name = member_name(value)
+            if name and name == candidate:
+                return username, candidate
+    logger.debug(
+        "wechat_golem: recall operator prefix %r not in member table; keeping as-is",
+        candidate,
+    )
+    return candidate, candidate
 
 
 def _string(value: Any) -> str:
@@ -100,11 +160,18 @@ class GolemRevokeNotice:
         return bool(self.room_id)
 
 
-def parse_revoke_notice(raw: Mapping[str, Any]) -> GolemRevokeNotice | None:
+def parse_revoke_notice(
+    raw: Mapping[str, Any],
+    *,
+    members: Mapping[str, Any] | None = None,
+) -> GolemRevokeNotice | None:
     """识别 ``type=10002`` 的撤回通知；不是就返回 None。
 
     Core 不会发单独的 ``sync::recall`` 事件，撤回通知混在
     ``sync::new_message`` 里，正文是 ``<sysmsg type="revokemsg">``。
+
+    ``members`` 是 ``username -> 显示名`` 的群成员表，用于把群正文前缀
+    里的别名解析成成员身份；私聊撤回不需要它。
     """
     if not isinstance(raw, Mapping):
         return None
@@ -144,6 +211,16 @@ def parse_revoke_notice(raw: Mapping[str, Any]) -> GolemRevokeNotice | None:
     room_name = _string(raw.get("room_name")) or _string(raw.get("chatroom_name"))
     if not room_name and room_id and receiver_id == room_id:
         room_name = receiver_name
+
+    # 群消息的 sender 是房间号；真正的操作人只在正文前缀里：
+    #   wxid_xxx:\n<sysmsg type="revokemsg">...
+    # 私聊撤回没有前缀，保持原有行为（sender 就是对方 wxid）。
+    if room_id:
+        operator = _revoke_operator_prefix(content)
+        if operator:
+            sender_id, sender_name = _resolve_revoke_operator(operator, members)
+        elif sender_name == room_id:
+            sender_name = ""
 
     timestamp = 0
     raw_time = raw.get("create_time")

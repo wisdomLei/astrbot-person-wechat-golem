@@ -608,14 +608,38 @@ class GolemPlatformAdapter(Platform):
                 self.meta().id,
             )
             return
-        logger.debug(
-            "wechat_golem(%s): inbound recall session=%s target=%s operator=%s",
+        logger.info(
+            "wechat_golem(%s): inbound recall room=%s room_name=%s session=%s "
+            "target=%s operator=%s text=%s",
             self.meta().id,
+            notice.room_id or "-",
+            notice.room_name or group_name or "-",
             message.session_id,
             notice.target_message_id,
             notice.sender_id,
+            notice.text,
         )
         self.commit_event(self.create_event(message))
+
+    def _recall_members_hint(self, raw: dict[str, Any]) -> dict[str, str] | None:
+        """同步入口没拿到成员表时，读 contact/detail 缓存（不发请求）。"""
+        room_id = unwrap_string(raw.get("room_id"))
+        if not room_id:
+            for key in ("sender", "receiver"):
+                value = unwrap_string(raw.get(key))
+                if "@chatroom" in value:
+                    room_id = value
+                    break
+        if not room_id:
+            return None
+        getter = getattr(self.directory, "cached_profile", None)
+        if not callable(getter):
+            return None
+        try:
+            members = getattr(getter(room_id), "members", None)
+        except Exception:  # noqa: BLE001 - 成员表只影响别名解析，失败按无缓存处理
+            return None
+        return dict(members) if members else None
 
     def _handle_raw(
         self,
@@ -630,7 +654,10 @@ class GolemPlatformAdapter(Platform):
         # Core 没有单独的 sync::recall 事件：撤回通知是 type=10002 的普通
         # 消息，正文为 <sysmsg type="revokemsg">。必须在 parse_inbound 之前
         # 识别，否则会被当成不支持的消息类型丢掉。
-        notice = parse_revoke_notice(raw)
+        notice = parse_revoke_notice(
+            raw,
+            members=members or self._recall_members_hint(raw),
+        )
         if notice is not None:
             self._commit_recall_notice(notice, group_name=group_name)
             return
@@ -808,7 +835,10 @@ class GolemPlatformAdapter(Platform):
 
         # 撤回通知是 type=10002 的普通消息，必须先于 parse_inbound 识别，
         # 否则会被下面的“不支持类型”分支丢掉。
-        notice = parse_revoke_notice(raw)
+        notice = parse_revoke_notice(
+            raw,
+            members=members or self._recall_members_hint(raw),
+        )
         if notice is not None:
             self._commit_recall_notice(notice, group_name=group_name)
             return

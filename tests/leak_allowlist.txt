@@ -32,3 +32,5 @@ wxid_fake_owner
 wxid_fake_member
 wxid_fake_other
 123456789@chatroom
+wxid_third
+wxid_alias
