@@ -20,8 +20,11 @@
 成员目录同时保留 ``display_name`` 与 ``nickname``：群聊显示名优先取群名片，
 没有群名片时才退回昵称。``contact/detail`` 的成员表只有昵称，不能当成群名片。
 
-缓存策略与旧实现保持一致：成功缓存 600 秒，失败（或成员表为空）只缓存
-60 秒后重试。查询失败只是“没有名字”，绝不抛出异常影响消息投递。
+缓存策略：成功缓存 600 秒，失败（或成员表为空）只缓存 60 秒后重试。
+缓存过期后条目不会立即丢弃：读取路径（``cached_profile``）继续返回上一次
+成功的资料（stale），同时 ``needs_refresh`` 允许后台刷新；刷新成功后原子
+替换，刷新失败保留旧资料。失败/空结果只作为“从未成功过”时的冷启动占位，
+绝不覆盖已有的成功资料。查询失败只是“没有名字”，绝不抛出异常影响消息投递。
 """
 
 from __future__ import annotations
@@ -250,15 +253,59 @@ class GolemMemberDirectory:
 
     # ------------------------------------------------------------------ 缓存
 
-    def _fresh(self, room_id: str) -> _Entry | None:
+    def _lookup(self, room_id: str) -> _Entry | None:
+        """读取缓存条目（包括已过期的 stale 条目），不丢弃旧数据。"""
         entry = self._entries.get(room_id)
+        if entry is not None:
+            self._entries.move_to_end(room_id)
+        return entry
+
+    def _fresh(self, room_id: str) -> _Entry | None:
+        """只返回 TTL 内的条目；过期条目保留在缓存里继续供 stale 读取。"""
+        entry = self._lookup(room_id)
         if entry is None:
             return None
         if entry.expires_at <= self._clock():
-            self._entries.pop(room_id, None)
             return None
-        self._entries.move_to_end(room_id)
         return entry
+
+    @staticmethod
+    def _is_useful(profile: GolemGroupProfile) -> bool:
+        return bool(profile.name or profile.has_members)
+
+    @staticmethod
+    def _merge_profiles(
+        previous: GolemGroupProfile,
+        current: GolemGroupProfile,
+    ) -> GolemGroupProfile:
+        """刷新不完整时合并新旧资料：新数据优先，旧资料兜底不丢。"""
+        details: dict[str, GolemMember] = dict(previous.member_details)
+        for username, member in current.member_details.items():
+            old = details.get(username)
+            details[username] = GolemMember(
+                username=username,
+                nickname=member.nickname or (old.nickname if old else ""),
+                display_name=member.display_name or (old.display_name if old else ""),
+            )
+        members = dict(previous.members)
+        members.update(current.members)
+        if details:
+            merged_names = _catalog_to_name_map(details)
+            for username, name in merged_names.items():
+                if name:
+                    members[username] = name
+        return GolemGroupProfile(
+            room_id=current.room_id or previous.room_id,
+            name=current.name or previous.name,
+            member_count=(
+                current.member_count
+                if current.member_count is not None
+                else previous.member_count
+            ),
+            announcement=current.announcement or previous.announcement,
+            members=members,
+            member_details=details,
+        )
 
     def _store(
         self,
@@ -303,19 +350,32 @@ class GolemMemberDirectory:
     # ----------------------------------------------------------- 同步读取缓存
 
     def cached_profile(self, room_id: str) -> GolemGroupProfile:
-        """只读缓存（不发起网络请求、不计数）；没有新鲜缓存返回空资料。"""
+        """只读缓存（不发起网络请求、不计数）。
+
+        没有缓存时返回空资料；条目过期后仍返回上一次成功的资料（stale），
+        由 ``needs_refresh`` 触发后台刷新，避免入站路径因缓存过期认不出人。
+        """
         resolved = (room_id or "").strip()
         if not resolved:
             return EMPTY_PROFILE
-        entry = self._fresh(resolved)
+        entry = self._lookup(resolved)
         if entry is None:
             return GolemGroupProfile(room_id=resolved)
         return entry.profile
 
+    def has_catalog(self, room_id: str) -> bool:
+        """缓存里是否已有可用的成员目录（包括 stale 数据）。"""
+        resolved = (room_id or "").strip()
+        if not resolved:
+            return False
+        entry = self._lookup(resolved)
+        return entry is not None and entry.profile.has_members
+
     def needs_refresh(self, room_id: str) -> bool:
         """当前群资料是否需要发起一次后台刷新。
 
-        * 没有缓存、或只有 ``contact_for`` 的旧缓存（未补齐群资料）→ 需要；
+        * 没有缓存、缓存已过期、或只有 ``contact_for`` 的旧缓存（未补齐群资料）
+          → 需要；过期时缓存仍可读取，只是允许/触发后台刷新；
         * 完整资料在 TTL 内、或刚失败处于退避期 → 不需要。
         """
         resolved = (room_id or "").strip()
@@ -431,7 +491,23 @@ class GolemMemberDirectory:
                 return cached.profile.as_contact()
 
             fetched = await self._fetch_contact(room_id)
+            previous = self._entries.get(room_id)
+            previous_profile = (
+                previous.profile
+                if previous is not None and self._is_useful(previous.profile)
+                else None
+            )
             if fetched is None:
+                if previous_profile is not None:
+                    # 刷新失败保留旧资料，短 TTL 后重试，绝不用空资料覆盖。
+                    self._store(
+                        room_id,
+                        previous_profile,
+                        ttl_s=self.failure_ttl_s,
+                        complete=previous.complete,
+                        backoff=True,
+                    )
+                    return previous_profile.as_contact()
                 self._store(
                     room_id,
                     GolemGroupProfile(room_id=room_id),
@@ -442,27 +518,35 @@ class GolemMemberDirectory:
                 return "", {}
 
             name, members = fetched
-            # 空成员表可能只是暂时失败，用短 TTL 稍后重试。
-            ttl = self.ttl_s if members else self.failure_ttl_s
+            profile = GolemGroupProfile(
+                room_id=room_id,
+                name=name,
+                members=members,
+                member_details={
+                    username: GolemMember(
+                        username=username,
+                        nickname="" if name_value == username else name_value,
+                    )
+                    for username, name_value in members.items()
+                },
+            )
+            if previous_profile is not None and not members:
+                # 空成员表可能只是暂时失败：保留之前的成员目录，不覆盖好数据。
+                profile = self._merge_profiles(previous_profile, profile)
+                ttl = self.failure_ttl_s
+                backoff = True
+            else:
+                # 空成员表可能只是暂时失败，用短 TTL 稍后重试。
+                ttl = self.ttl_s if members else self.failure_ttl_s
+                backoff = not members
             self._store(
                 room_id,
-                GolemGroupProfile(
-                    room_id=room_id,
-                    name=name,
-                    members=members,
-                    member_details={
-                        username: GolemMember(
-                            username=username,
-                            nickname="" if name_value == username else name_value,
-                        )
-                        for username, name_value in members.items()
-                    },
-                ),
+                profile,
                 ttl_s=ttl,
                 complete=False,
-                backoff=not members,
+                backoff=backoff,
             )
-            return name, dict(members)
+            return profile.name, dict(profile.members)
 
     async def member_table(self, room_id: str) -> dict[str, str]:
         """``username -> 显示名``；拿不到就返回空表。
@@ -519,7 +603,26 @@ class GolemMemberDirectory:
             members_data = await self._fetch_members(room_id)
             info = await self._fetch_info(room_id)
 
+            previous_entry = self._entries.get(room_id)
+            previous_profile = (
+                previous_entry.profile
+                if previous_entry is not None
+                and self._is_useful(previous_entry.profile)
+                else None
+            )
+
             if contacts is None and members_data is None and info is None:
+                if previous_profile is not None:
+                    # 刷新失败：保留上一次成功的资料，短 TTL 后重试。
+                    profile = self._with_fallback(previous_profile, fallback_name)
+                    self._store(
+                        room_id,
+                        profile,
+                        ttl_s=self.failure_ttl_s,
+                        complete=previous_entry.complete,
+                        backoff=True,
+                    )
+                    return profile
                 profile = GolemGroupProfile(room_id=room_id, name=fallback_name)
                 self._store(
                     room_id,
@@ -568,6 +671,10 @@ class GolemMemberDirectory:
             if member_count is None and members:
                 member_count = len(members)
 
+            is_chatroom = room_id.endswith("@chatroom")
+            enrichment_failed = is_chatroom and (
+                members_data is None or info is None
+            )
             profile = GolemGroupProfile(
                 room_id=room_id,
                 name=name,
@@ -576,15 +683,22 @@ class GolemMemberDirectory:
                 members=dict(members),
                 member_details=dict(member_details),
             )
+            refreshed_has_members = profile.has_members
+            if previous_profile is not None and (
+                contacts is None
+                or enrichment_failed
+                or not refreshed_has_members
+            ):
+                # 部分接口失败/成员表为空：保留旧成员目录兜底，避免用空/仅昵称
+                # 目录覆盖已有的成功资料；下一次成功刷新再原子替换。
+                profile = self._merge_profiles(previous_profile, profile)
+                if not profile.name:
+                    profile = self._with_fallback(profile, fallback_name)
             # 任一可选接口失败、或成员表为空时，都用短 TTL 重试；
             # 避免把“暂时查不到”缓存 10 分钟。
-            is_chatroom = room_id.endswith("@chatroom")
-            enrichment_failed = is_chatroom and (
-                members_data is None or info is None
-            )
             ttl = (
                 self.ttl_s
-                if members and not enrichment_failed
+                if refreshed_has_members and not enrichment_failed
                 else self.failure_ttl_s
             )
             self._store(
@@ -592,6 +706,6 @@ class GolemMemberDirectory:
                 profile,
                 ttl_s=ttl,
                 complete=True,
-                backoff=not members,
+                backoff=not profile.has_members,
             )
             return profile

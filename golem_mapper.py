@@ -26,6 +26,27 @@ from astrbot.api.platform import (
 TEXT_MESSAGE_TYPE = 1
 """Golem 的文本消息类型。"""
 
+SENDER_PLACEHOLDER = "某群友"
+"""解析不到真实显示名（或只拿到 wxid）时使用的占位名，绝不把 wxid 当显示名。"""
+
+
+def _is_wxid_like(value: str) -> bool:
+    """是否形如微信账号 ID（``wxid_...``，大小写不敏感）。"""
+    return str(value or "").strip().lower().startswith("wxid_")
+
+
+def _safe_sender_name(name: str, sender_id: str) -> str:
+    """确保发送者显示名不是空、不是 sender_id、也不是 wxid 原始账号。"""
+    candidate = str(name or "").strip()
+    if not candidate:
+        return SENDER_PLACEHOLDER
+    if _is_wxid_like(candidate):
+        return SENDER_PLACEHOLDER
+    if sender_id and candidate == str(sender_id).strip():
+        return SENDER_PLACEHOLDER
+    return candidate
+
+
 def _prefix_is_group_style(content: str) -> bool:
     """WeChat 群正文的发送者前缀固定写成 ``昵称:\\n正文``。
 
@@ -277,6 +298,9 @@ def parse_inbound(
     ``nickname`` 字段的映射）的成员目录。群聊已知发送者 ID 时，群名片
     （``display_name``）优先于 Core 给的原始昵称；没有群名片或目录未就绪时
     保持原来的名字。私聊不受成员目录影响。
+
+    最终显示名如果为空、等于 ``sender_id`` 或形如 ``wxid_...``，统一替换成
+    ``SENDER_PLACEHOLDER`` 占位名；``sender_id`` 本身保持原样不动。
     """
     if not isinstance(raw, Mapping):
         return None
@@ -357,6 +381,10 @@ def parse_inbound(
         elif not sender_name and nickname:
             sender_name = nickname
 
+    # 统一名字出口：空名、等于 sender_id、或 wxid 形态一律用占位名，
+    # 避免缓存未命中时把 wxid 当成显示名；sender_id 保持原样不动。
+    sender_name = _safe_sender_name(sender_name, sender_id)
+
     new_id = unwrap_string(raw.get("new_id")) or unwrap_string(raw.get("newId"))
     core_id = unwrap_string(raw.get("id"))
     message_id = new_id or core_id or _fallback_message_id(raw)
@@ -415,9 +443,14 @@ def build_astrbot_message(
         sender_id = inbound.sender_id or inbound.receiver_id
         abm.session_id = sender_id
 
+    nickname = inbound.sender_name
+    if not nickname or _is_wxid_like(nickname) or (
+        sender_id and nickname == sender_id
+    ):
+        nickname = _safe_sender_name(nickname, sender_id)
     abm.sender = MessageMember(
         user_id=sender_id,
-        nickname=inbound.sender_name or sender_id or None,
+        nickname=nickname or None,
     )
     return abm
 

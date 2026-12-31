@@ -34,6 +34,7 @@ from plugins.wechat_golem.golem_adapter import (  # noqa: E402
     GolemPlatformAdapter,
 )
 from plugins.wechat_golem.golem_event import GolemMessageEvent  # noqa: E402
+from plugins.wechat_golem.golem_mapper import SENDER_PLACEHOLDER  # noqa: E402
 from plugins.wechat_golem.golem_members import (  # noqa: E402
     GolemGroupProfile,
     GolemMember,
@@ -342,43 +343,169 @@ class _StreamDirectory:
         return {"rooms": 1}
 
 
+class _StaleStreamDirectory(_StreamDirectory):
+    def __init__(self) -> None:
+        super().__init__()
+        self.profile = GolemGroupProfile(
+            room_id="123@chatroom",
+            name="旧群名",
+            members={"wxid_a": "旧群名片"},
+            member_details={
+                "wxid_a": GolemMember(
+                    "wxid_a",
+                    nickname="原始昵称",
+                    display_name="旧群名片",
+                )
+            },
+        )
+        self.refresh_pending = True
+
+
+class _FailingStreamDirectory:
+    def __init__(self) -> None:
+        self.profile_calls = 0
+
+    def cached_profile(self, room_id):
+        return GolemGroupProfile(room_id=room_id)
+
+    def needs_refresh(self, room_id):
+        return True
+
+    async def group_profile(self, room_id, *, fallback_name="", refresh=False):
+        self.profile_calls += 1
+        raise RuntimeError("core down")
+
+    def stats(self) -> dict:
+        return {"rooms": 0}
+
+
+def _stream_group_raw(new_id: int, *, sender_name: str = "") -> dict:
+    raw = {
+        "id": new_id,
+        "new_id": new_id,
+        "content": {"value": "你好"},
+        "sender": {"value": "wxid_a"},
+        "receiver": {"value": "123@chatroom"},
+        "room_id": "123@chatroom",
+        "type": 1,
+    }
+    if sender_name:
+        raw["sender_name"] = {"value": sender_name}
+    return raw
+
+
 class StreamGroupContextTests(unittest.TestCase):
-    def test_first_message_uses_raw_name_then_display_name_after_prewarm(self) -> None:
+    def test_cold_start_waits_for_profile_then_uses_display_name(self) -> None:
         adapter, queue = make_adapter()
         directory = _StreamDirectory()
         adapter.directory = directory
 
-        def raw(new_id: int) -> dict:
-            return {
-                "id": new_id,
-                "new_id": new_id,
-                "content": {"value": "你好"},
-                "sender": {"value": "wxid_a"},
-                "sender_name": {"value": "原始昵称"},
-                "receiver": {"value": "123@chatroom"},
-                "room_id": "123@chatroom",
-                "type": 1,
-            }
+        async def run() -> None:
+            directory.gate.set()
+            await adapter._handle_stream_raw(
+                _stream_group_raw(41, sender_name="原始昵称")
+            )
+
+        asyncio.run(run())
+        self.assertEqual(directory.profile_calls, 1)
+        event = queue.get_nowait()
+        self.assertEqual(event.get_sender_id(), "wxid_a")
+        self.assertEqual(event.get_sender_name(), "群名片甲")
+        self.assertEqual(event.message_obj.group.group_name, "测试群")
+
+    def test_cold_start_timeout_degrades_and_reuses_single_flight_task(self) -> None:
+        adapter, queue = make_adapter()
+        directory = _StreamDirectory()
+        adapter.directory = directory
+        adapter.cold_profile_wait_timeout_s = 0.05
 
         async def run() -> None:
-            # 首次消息不等后台预热，先用 Core 的原始名字。
-            await adapter._handle_stream_raw(raw(41))
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            await adapter._handle_stream_raw(_stream_group_raw(41))
+            elapsed = loop.time() - started
+            self.assertLess(elapsed, 1.0)
             first = queue.get_nowait()
-            self.assertEqual(first.get_sender_name(), "原始昵称")
-            # 首条消息处理完时后台预热任务甚至还没开始跑（完全不阻塞投递）。
-            self.assertEqual(directory.profile_calls, 0)
+            self.assertEqual(first.get_sender_id(), "wxid_a")
+            self.assertEqual(first.get_sender_name(), SENDER_PLACEHOLDER)
+
+            # 第二条消息复用仍在进行的刷新任务，不重复请求 golem-core。
+            adapter.cold_profile_wait_timeout_s = 0.01
+            await adapter._handle_stream_raw(_stream_group_raw(42))
+            self.assertEqual(directory.profile_calls, 1)
+            second = queue.get_nowait()
+            self.assertEqual(second.get_sender_name(), SENDER_PLACEHOLDER)
+
+            # 任务仍在后台运行，放行后清理。
+            directory.gate.set()
+            await adapter._cancel_profile_tasks()
+
+        asyncio.run(run())
+
+    def test_cold_start_failure_degrades_to_placeholder(self) -> None:
+        adapter, queue = make_adapter()
+        directory = _FailingStreamDirectory()
+        adapter.directory = directory
+
+        async def run() -> None:
+            await adapter._handle_stream_raw(_stream_group_raw(51))
+
+        asyncio.run(run())
+        self.assertEqual(directory.profile_calls, 1)
+        event = queue.get_nowait()
+        self.assertEqual(event.get_sender_id(), "wxid_a")
+        self.assertEqual(event.get_sender_name(), SENDER_PLACEHOLDER)
+
+    def test_cold_start_single_flight_for_concurrent_messages(self) -> None:
+        adapter, queue = make_adapter()
+        directory = _StreamDirectory()
+        adapter.directory = directory
+
+        async def run() -> None:
+            first = asyncio.create_task(
+                adapter._handle_stream_raw(_stream_group_raw(61, sender_name="原始昵称"))
+            )
+            second = asyncio.create_task(
+                adapter._handle_stream_raw(_stream_group_raw(62, sender_name="原始昵称"))
+            )
+            await asyncio.sleep(0.02)
+            self.assertEqual(directory.profile_calls, 1)
+            directory.gate.set()
+            await asyncio.gather(first, second)
+
+        asyncio.run(run())
+        self.assertEqual(directory.profile_calls, 1)
+        events = [queue.get_nowait() for _ in range(queue.qsize())]
+        self.assertEqual(len(events), 2)
+        self.assertEqual({event.get_sender_name() for event in events}, {"群名片甲"})
+
+    def test_stale_profile_does_not_block_and_refreshes_in_background(self) -> None:
+        adapter, queue = make_adapter()
+        directory = _StaleStreamDirectory()
+        adapter.directory = directory
+
+        async def run() -> None:
+            await asyncio.wait_for(
+                adapter._handle_stream_raw(
+                    _stream_group_raw(71, sender_name="原始昵称")
+                ),
+                timeout=0.5,
+            )
+            first = queue.get_nowait()
+            # 有 stale 目录时立即用旧群名片，不等待后台刷新。
+            self.assertEqual(first.get_sender_name(), "旧群名片")
             await asyncio.sleep(0)
             self.assertEqual(directory.profile_calls, 1)
+            self.assertTrue(adapter._profile_tasks)
 
             directory.gate.set()
-            tasks = list(adapter._profile_tasks.values())
-            if tasks:
-                await asyncio.gather(*tasks)
+            await asyncio.gather(*adapter._profile_tasks.values())
             await asyncio.sleep(0)
 
-            await adapter._handle_stream_raw(raw(42))
+            await adapter._handle_stream_raw(
+                _stream_group_raw(72, sender_name="原始昵称")
+            )
             second = queue.get_nowait()
-            self.assertEqual(second.get_sender_id(), "wxid_a")
             self.assertEqual(second.get_sender_name(), "群名片甲")
             self.assertEqual(second.message_obj.group.group_name, "测试群")
 
@@ -458,10 +585,10 @@ class InboundRecallTests(unittest.TestCase):
 class _StubDirectory:
     def __init__(self, profile: GolemGroupProfile) -> None:
         self.profile = profile
-        self.calls: list[tuple[str, str]] = []
+        self.calls: list[tuple[str, str, bool]] = []
 
     async def group_profile(self, room_id, *, fallback_name="", refresh=False):
-        self.calls.append((room_id, fallback_name))
+        self.calls.append((room_id, fallback_name, refresh))
         return self.profile
 
     def stats(self) -> dict:
@@ -501,6 +628,22 @@ class GetGroupTests(unittest.TestCase):
     def test_get_group_without_id_returns_none(self) -> None:
         adapter, _ = make_adapter()
         self.assertIsNone(asyncio.run(adapter.get_group("  ")))
+
+    def test_get_group_forwards_refresh_flag(self) -> None:
+        adapter, _ = make_adapter()
+        directory = _StubDirectory(
+            GolemGroupProfile(room_id="123@chatroom", members={"wxid_a": "阿甲"})
+        )
+        adapter.directory = directory
+
+        asyncio.run(adapter.get_group("123@chatroom"))
+        asyncio.run(adapter.get_group("123@chatroom", refresh=True))
+        asyncio.run(adapter.get_group("123@chatroom", refresh=False))
+
+        self.assertEqual(
+            [call[2] for call in directory.calls],
+            [False, True, False],
+        )
 
 
 class _FakeHost:

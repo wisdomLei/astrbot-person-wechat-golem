@@ -78,6 +78,11 @@ DEFAULT_STARTUP_PROBE_GRACE_S = 15.0
 ACCOUNT_PROBE_INTERVAL_S = 60.0
 """启动阶段自消息探测的宽限时间：超过后即使还没拿到自身 wxid 也放行缓存消息。"""
 
+COLD_PROFILE_WAIT_TIMEOUT_S = 2.0
+"""冷启动（缓存里完全没有该群成员目录）时等待一次群资料的最长秒数。
+
+只有冷启动/首次见群才短暂等待；已有 stale 缓存时绝不阻塞入站消息投递。"""
+
 MAX_STARTUP_BUFFER = 500
 """启动窗口内最多缓存的入站消息条数；超过时提前放行，避免积压/丢消息。"""
 
@@ -300,6 +305,7 @@ class GolemPlatformAdapter(Platform):
         self._inbound_refs: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._group_names: OrderedDict[str, tuple[str, float]] = OrderedDict()
         self._profile_tasks: dict[str, asyncio.Task] = {}
+        self.cold_profile_wait_timeout_s = COLD_PROFILE_WAIT_TIMEOUT_S
         self._first_raw_logged = False
         # 启动阶段（自身 wxid 探测完成前）的自消息兜底：
         # 期间入站消息先缓存、不立即投递；探测完成后按 self_wxid / 发送回执
@@ -378,23 +384,23 @@ class GolemPlatformAdapter(Platform):
         except Exception:  # noqa: BLE001
             return False
 
-    def _schedule_profile_refresh(
+    def _ensure_profile_task(
         self,
         room_id: str,
         *,
         fallback_name: str = "",
-    ) -> None:
-        """后台预热群资料/成员目录；不阻塞当前消息投递。"""
+    ) -> asyncio.Task | None:
+        """确保每个群最多只有一个进行中的 group_profile 任务（single-flight）。"""
         room = (room_id or "").strip()
         if not room or not self._needs_profile_refresh(room):
-            return
+            return None
         existing = self._profile_tasks.get(room)
         if existing is not None and not existing.done():
-            return
+            return existing
 
-        async def _refresh() -> None:
+        async def _refresh() -> GolemGroupProfile | None:
             try:
-                await self.directory.group_profile(
+                return await self.directory.group_profile(
                     room,
                     fallback_name=fallback_name,
                 )
@@ -408,12 +414,13 @@ class GolemPlatformAdapter(Platform):
                     room,
                     exc,
                 )
+                return None
 
         try:
             task = asyncio.create_task(_refresh())
         except RuntimeError:
             # 没有运行中的事件循环（例如同步单测直接调 _handle_inbound）。
-            return
+            return None
         self._profile_tasks[room] = task
 
         def _done(finished: asyncio.Task) -> None:
@@ -425,6 +432,55 @@ class GolemPlatformAdapter(Platform):
                 pass
 
         task.add_done_callback(_done)
+        return task
+
+    def _schedule_profile_refresh(
+        self,
+        room_id: str,
+        *,
+        fallback_name: str = "",
+    ) -> None:
+        """后台预热群资料/成员目录；不阻塞当前消息投递。"""
+        self._ensure_profile_task(room_id, fallback_name=fallback_name)
+
+    async def _wait_for_cold_profile(
+        self,
+        room_id: str,
+        *,
+        fallback_name: str = "",
+    ) -> bool:
+        """冷启动时短超时等待一次群资料刷新；超时/失败返回 False 继续降级。
+
+        复用 ``_profile_tasks`` 里的进行中任务做 single-flight，避免并发消息
+        对同一群重复打 golem-core。超时后任务继续在后台完成，后续消息可以
+        直接复用它的结果。
+        """
+        task = self._ensure_profile_task(room_id, fallback_name=fallback_name)
+        if task is None:
+            return False
+        try:
+            timeout = max(0.0, float(self.cold_profile_wait_timeout_s))
+        except (TypeError, ValueError):
+            timeout = COLD_PROFILE_WAIT_TIMEOUT_S
+        if timeout <= 0:
+            return False
+        try:
+            profile = await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        except asyncio.TimeoutError:
+            logger.debug(
+                "wechat_golem(%s): cold profile wait timed out (room=%s, %.2fs)",
+                self.meta().id,
+                room_id,
+                timeout,
+            )
+            return False
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - 预热失败/超时都走占位名降级
+            return False
+        return bool(
+            isinstance(profile, GolemGroupProfile) and profile.has_members
+        )
 
     async def _cancel_profile_tasks(self) -> None:
         tasks = list(self._profile_tasks.values())
@@ -463,7 +519,11 @@ class GolemPlatformAdapter(Platform):
         return group_name, members, catalog
 
     async def get_group(self, group_id: str | None = None, **kwargs) -> Group | None:
-        """返回群信息：群名、成员数、成员表（公告暂不放进 Group）。"""
+        """返回群信息：群名、成员数、成员表（公告暂不放进 Group）。
+
+        默认复用成员目录缓存（600 秒）；调用方传 ``refresh=True`` 时强制向 Core
+        重新拉取群资料与成员名单（供退群检查等需要最新名单的场景使用）。
+        """
         resolved = str(group_id or "").strip()
         if not resolved:
             return None
@@ -473,6 +533,7 @@ class GolemPlatformAdapter(Platform):
             profile = await self.directory.group_profile(
                 resolved,
                 fallback_name=cached_name,
+                refresh=bool(kwargs.get("refresh", False)),
             )
         except asyncio.CancelledError:
             raise
@@ -1233,18 +1294,31 @@ class GolemPlatformAdapter(Platform):
                 pass
 
     async def _handle_stream_raw(self, raw: dict[str, Any]) -> None:
-        """处理 SSE 流里的一条原始消息：群聊先读缓存并按需后台预热目录。"""
+        """处理 SSE 流里的一条原始消息：群聊先读缓存并按需预热目录。
+
+        缓存里完全没有该群成员目录（冷启动/首次见群）时，短暂等待一次
+        ``group_profile``（有 single-flight 与短超时）；已有 stale 目录时
+        只触发后台刷新，绝不阻塞消息投递。
+        """
         hint_room, hint_name = inbound_room_hint(raw)
         members = None
         member_catalog = None
         group_name = ""
         if hint_room:
-            # 群名/成员目录只同步读缓存；首次拿到之前先用原名，后台预热
-            # group_profile 写入缓存，后续消息再用群名片，消息投递不被阻塞。
             group_name, members, member_catalog = self._group_context(
                 hint_room,
                 fallback_name=hint_name,
             )
+            if not members and not member_catalog:
+                warmed = await self._wait_for_cold_profile(
+                    hint_room,
+                    fallback_name=group_name or hint_name,
+                )
+                if warmed:
+                    group_name, members, member_catalog = self._group_context(
+                        hint_room,
+                        fallback_name=hint_name,
+                    )
         # 先用轻量 room hint 查成员上下文，再带上下文只解析一次。
         probe = parse_inbound(
             raw,

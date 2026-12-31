@@ -402,7 +402,117 @@ class ParsingTests(unittest.TestCase):
 
         clock.now += 601
         self.assertTrue(directory.needs_refresh(ROOM))
-        self.assertEqual(directory.cached_profile(ROOM).members, {})
+        # 过期后不先 pop：stale 资料继续可读，且单纯读取不会请求 Core。
+        self.assertEqual(directory.cached_profile(ROOM), profile)
+        self.assertEqual(directory.cached_profile(ROOM).members["wxid_a"], "阿甲（群名片）")
+        self.assertEqual(directory.stats()["rooms"], 1)
+        self.assertEqual(len(client.calls), 3)
+
+    def test_group_profile_refreshes_after_ttl_and_replaces_atomically(self) -> None:
+        clock = FakeClock()
+        client = FakeClient(contacts=CONTACT_OK, members=MEMBERS_OK, info=INFO_OK)
+        directory = make_directory(client, clock)
+
+        first = asyncio.run(directory.group_profile(ROOM))
+        self.assertEqual(first.name, "测试群")
+
+        client.contacts = {
+            ROOM: {
+                "display_name": "新群名",
+                "members": {"wxid_a": "新甲", "zhangsan": "张三"},
+            }
+        }
+        clock.now += 601
+        refreshed = asyncio.run(directory.group_profile(ROOM))
+
+        self.assertEqual(refreshed.name, "新群名")
+        self.assertEqual(refreshed.members["wxid_a"], "阿甲（群名片）")
+        self.assertEqual(directory.cached_profile(ROOM), refreshed)
+        self.assertEqual(len(client.calls), 6)
+
+    def test_refresh_failure_keeps_stale_profile(self) -> None:
+        clock = FakeClock()
+        client = FakeClient(contacts=CONTACT_OK, members=MEMBERS_OK, info=INFO_OK)
+        directory = make_directory(client, clock)
+
+        profile = asyncio.run(directory.group_profile(ROOM))
+        clock.now += 601
+        client.contact_error = RuntimeError("contact down")
+        client.members_error = RuntimeError("members down")
+        client.info_error = RuntimeError("info down")
+
+        kept = asyncio.run(directory.group_profile(ROOM, fallback_name="兜底群名"))
+        self.assertEqual(kept.name, "测试群")
+        self.assertEqual(kept.members, profile.members)
+        self.assertEqual(kept.member_details, profile.member_details)
+        self.assertEqual(directory.cached_profile(ROOM).members, profile.members)
+        self.assertEqual(len(client.calls), 6)
+
+        # 失败后进入短退避：30 秒内不重复打 Core，到期后再试。
+        clock.now += 30
+        asyncio.run(directory.group_profile(ROOM))
+        self.assertEqual(len(client.calls), 6)
+        clock.now += 31
+        asyncio.run(directory.group_profile(ROOM))
+        self.assertEqual(len(client.calls), 9)
+
+    def test_partial_refresh_failure_keeps_previous_display_names(self) -> None:
+        clock = FakeClock()
+        client = FakeClient(contacts=CONTACT_OK, members=MEMBERS_OK, info=INFO_OK)
+        directory = make_directory(client, clock)
+
+        profile = asyncio.run(directory.group_profile(ROOM))
+        clock.now += 601
+        # 成员接口失败，只剩 contact/detail 的昵称表：不能冲掉群名片。
+        client.contacts = {
+            ROOM: {
+                "display_name": "新群名",
+                "members": {"wxid_a": "阿甲新昵称"},
+            }
+        }
+        client.members_error = RuntimeError("members down")
+        client.info_error = RuntimeError("info down")
+
+        refreshed = asyncio.run(directory.group_profile(ROOM))
+        self.assertEqual(refreshed.name, "新群名")
+        self.assertEqual(refreshed.members["wxid_a"], "阿甲（群名片）")
+        self.assertEqual(refreshed.display_name_for("wxid_a"), "阿甲（群名片）")
+        self.assertEqual(refreshed.member_details["wxid_a"].nickname, "阿甲新昵称")
+        # 旧目录里其它成员仍保留。
+        self.assertEqual(refreshed.members["wxid_b"], "乙")
+        self.assertEqual(refreshed.members["wxid_c"], "wxid_c")
+        self.assertEqual(refreshed.members["zhangsan"], "张三")
+        self.assertEqual(directory.cached_profile(ROOM), refreshed)
+        self.assertEqual(profile.members["wxid_a"], "阿甲（群名片）")
+
+    def test_empty_refresh_does_not_overwrite_good_catalog(self) -> None:
+        clock = FakeClock()
+        client = FakeClient(contacts=CONTACT_OK, members=MEMBERS_OK, info=INFO_OK)
+        directory = make_directory(client, clock)
+
+        profile = asyncio.run(directory.group_profile(ROOM))
+        clock.now += 601
+        client.contacts = {ROOM: {"display_name": "空群名"}}
+        client.members = {"result": {"list": []}}
+        client.info = {}
+
+        refreshed = asyncio.run(directory.group_profile(ROOM))
+        self.assertEqual(refreshed.name, "空群名")
+        self.assertEqual(refreshed.members, profile.members)
+        self.assertEqual(directory.cached_profile(ROOM).members, profile.members)
+
+    def test_contact_for_refresh_failure_keeps_stale_contact(self) -> None:
+        clock = FakeClock()
+        client = FakeClient(contacts=CONTACT_OK)
+        directory = make_directory(client, clock)
+
+        name, members = asyncio.run(directory.contact_for(ROOM))
+        clock.now += 601
+        client.contact_error = RuntimeError("core down")
+        name2, members2 = asyncio.run(directory.contact_for(ROOM))
+        self.assertEqual((name2, members2), (name, members))
+        self.assertEqual(directory.cached_profile(ROOM).members, members)
+        self.assertEqual(len(client.calls), 2)
 
     def test_contact_for_cache_still_needs_full_profile_refresh(self) -> None:
         clock = FakeClock()

@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 # 导入 astrbot 会在 ASTRBOT_ROOT/data 下建运行时目录；测试时放到临时目录，
@@ -25,6 +26,7 @@ from astrbot.api.message_components import At, Plain  # noqa: E402
 from astrbot.api.platform import MessageType  # noqa: E402
 
 from golem_mapper import (  # noqa: E402
+    SENDER_PLACEHOLDER,
     build_astrbot_message,
     build_text_payload,
     parse_inbound,
@@ -393,6 +395,114 @@ class GroupSenderDisplayNameTests(unittest.TestCase):
         assert inbound is not None
         self.assertFalse(inbound.is_group)
         self.assertEqual(inbound.sender_name, "原始昵称")
+
+
+class SenderNamePlaceholderTests(unittest.TestCase):
+    def _group_raw(
+        self,
+        *,
+        sender: str = "wxid_a",
+        sender_name: str = "",
+        content: str = "你好",
+    ) -> dict:
+        raw: dict = {
+            "id": 201,
+            "new_id": 202,
+            "content": {"value": content},
+            "sender": {"value": sender},
+            "receiver": {"value": "123@chatroom"},
+            "room_id": "123@chatroom",
+            "type": 1,
+        }
+        if sender_name:
+            raw["sender_name"] = {"value": sender_name}
+        return raw
+
+    def test_wxid_sender_name_is_replaced_by_placeholder(self) -> None:
+        for raw in (
+            self._group_raw(sender_name="wxid_a"),
+            self._group_raw(sender_name="WXID_Upper"),
+            self._group_raw(),
+        ):
+            inbound = parse_inbound(raw)
+            assert inbound is not None
+            self.assertEqual(inbound.sender_id, "wxid_a")
+            self.assertEqual(inbound.sender_name, SENDER_PLACEHOLDER)
+            self.assertNotIn("wxid", inbound.sender_name.lower())
+            message = build_astrbot_message(inbound, self_id="astrbot")
+            assert message is not None
+            self.assertEqual(message.sender.user_id, "wxid_a")
+            self.assertEqual(message.sender.nickname, SENDER_PLACEHOLDER)
+
+    def test_wxid_prefix_without_catalog_uses_placeholder_and_keeps_sender_id(self) -> None:
+        inbound = parse_inbound(
+            self._group_raw(
+                sender="123@chatroom",
+                sender_name="",
+                content="wxid_sender:\n群消息",
+            )
+        )
+        assert inbound is not None
+        self.assertEqual(inbound.sender_id, "wxid_sender")
+        self.assertEqual(inbound.sender_name, SENDER_PLACEHOLDER)
+        self.assertEqual(inbound.content, "群消息")
+
+    def test_empty_or_sender_id_equal_name_uses_placeholder(self) -> None:
+        inbound = parse_inbound(
+            {
+                "id": 211,
+                "new_id": 212,
+                "content": {"value": "你好"},
+                "sender": {"username": "zhangsan", "nickname": ""},
+                "sender_name": {"value": "zhangsan"},
+                "receiver": {"value": "123@chatroom"},
+                "room_id": "123@chatroom",
+                "type": 1,
+            }
+        )
+        assert inbound is not None
+        self.assertEqual(inbound.sender_id, "zhangsan")
+        self.assertEqual(inbound.sender_name, SENDER_PLACEHOLDER)
+
+    def test_display_name_from_catalog_still_wins_over_placeholder(self) -> None:
+        inbound = parse_inbound(
+            self._group_raw(sender_name="wxid_a"),
+            member_catalog={
+                "wxid_a": {
+                    "username": "wxid_a",
+                    "nickname": "原始昵称",
+                    "display_name": "群名片甲",
+                }
+            },
+        )
+        assert inbound is not None
+        self.assertEqual(inbound.sender_id, "wxid_a")
+        self.assertEqual(inbound.sender_name, "群名片甲")
+
+    def test_placeholder_constant_is_configurable(self) -> None:
+        import golem_mapper
+
+        with unittest.mock.patch.object(golem_mapper, "SENDER_PLACEHOLDER", "群内某人"):
+            inbound = parse_inbound(self._group_raw())
+        assert inbound is not None
+        self.assertEqual(inbound.sender_name, "群内某人")
+        self.assertEqual(inbound.sender_id, "wxid_a")
+
+    def test_private_sender_without_name_does_not_expose_wxid(self) -> None:
+        inbound = parse_inbound(
+            {
+                "id": 221,
+                "new_id": 222,
+                "content": {"value": "你好"},
+                "sender": {"value": "wxid_x"},
+                "receiver": {"value": "wxid_bot"},
+                "type": 1,
+            }
+        )
+        assert inbound is not None
+        self.assertFalse(inbound.is_group)
+        self.assertEqual(inbound.sender_id, "wxid_x")
+        self.assertEqual(inbound.sender_name, SENDER_PLACEHOLDER)
 
 
 class EdgeCaseTests(unittest.TestCase):
